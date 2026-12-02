@@ -15,7 +15,7 @@ local function latex(inlines_or_blocks)
     doc = pandoc.Pandoc(inlines_or_blocks)
   end
   local s = pandoc.write(doc, 'latex')
-  return fix_latex((s:gsub('%s+$', '')))
+  return fix_latex((s:gsub('[ \t\r\n]+$', '')))
 end
 
 local function md_inline(str)
