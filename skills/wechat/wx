@@ -6,6 +6,7 @@
   wx inbox [N]           最近 N 条（默认 20）私聊新消息提醒
   wx send 名字 内容       给私聊好友发一条消息（群聊一律拒绝）。⚠ 先给用户看收件人和原文，用户确认了才执行
   wx send 名字 内容 --dry 只在输入框里试填、截图、再清空，不发送
+  wx sendfile 名字 文件   给私聊好友发一个文件（文件是 mini 上的本地路径，自动推到笔记本再发）。--dry 只粘贴不发
   wx read 名字            打开这个私聊，读出屏幕上最近的消息（会把它标成已读）
   wx scan                 立刻读一次会话列表（调试用，打印每行识别结果）
   wx autoreopen on|off   微信被关到托盘/最小化时，是否在键鼠空闲时自动打开并放到最底层（默认 on）
@@ -60,7 +61,7 @@ def b64(s):
 def ensure_code():
     """本地 win/ 下的脚本有改动就推到笔记本（按内容哈希）。"""
     import hashlib
-    hsh = hashlib.sha1(b''.join(open(os.path.join(TOOL, 'win', f), 'rb').read() for f in ('wxagent.py', 'wxlib.py'))).hexdigest()
+    hsh = hashlib.sha1(b''.join(open(os.path.join(TOOL, 'win', f), 'rb').read() for f in ('wxagent.py', 'wxlib.py', 'wxfile.py'))).hexdigest()
     mark = os.path.join(DATA, 'pushed.sha')
     try:
         if open(mark).read().strip() == hsh:
@@ -83,9 +84,29 @@ def agent(*args, timeout=120):
     return json.loads(line[-1])
 
 
+def sendfile(name, path, dry=False):
+    """给私聊好友发送一个文件。path 是 mini 上的本地文件，先推到笔记本再发（群聊会被 open_chat 拒绝）。"""
+    ensure_code()
+    if not os.path.exists(path):
+        raise SystemExit('文件不存在：' + path)
+    remote_dir = WDIR + r'\outgoing'
+    tsx('sh', HOST, "New-Item -ItemType Directory -Force '%s' | Out-Null" % remote_dir)
+    rc, out, err = tsx('push', HOST, '-f', path, '-d', remote_dir)
+    if rc != 0:
+        raise SystemExit('推送文件到笔记本失败：' + (err or out))
+    remote_path = remote_dir + '\\' + os.path.basename(path)
+    ps = ("$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; & '%s' -X utf8 wxfile.py %s %s %s"
+          % (PY, b64(name), b64(remote_path), '' if dry else '--send'))
+    rc, out, err = wsh(ps, 120)
+    line = [l for l in out.strip().splitlines() if l.strip().startswith('{')]
+    if not line:
+        raise SystemExit('笔记本上执行失败：' + (err or out).strip()[-800:])
+    return json.loads(line[-1])
+
+
 def push_code():
     rc, out, err = tsx('sh', HOST, "New-Item -ItemType Directory -Force '%s' | Out-Null" % WDIR)
-    rc, out, err = tsx('push', HOST, '-f', os.path.join(TOOL, 'win', 'wxagent.py'), os.path.join(TOOL, 'win', 'wxlib.py'), '-d', WDIR)
+    rc, out, err = tsx('push', HOST, '-f', os.path.join(TOOL, 'win', 'wxagent.py'), os.path.join(TOOL, 'win', 'wxlib.py'), os.path.join(TOOL, 'win', 'wxfile.py'), '-d', WDIR)
     if rc != 0:
         raise SystemExit('推送脚本失败：' + err + out)
 
@@ -322,6 +343,12 @@ def main():
             raise SystemExit('用法：wx send 名字 内容 [--dry]')
         args = [x for x in a[1:] if x != '--dry']
         r = agent('send', b64(args[0]), b64(' '.join(args[1:]) if len(args) > 2 else args[1]), *(['--dry'] if '--dry' in a else []), timeout=90)
+        print(json.dumps(r, ensure_ascii=False, indent=1))
+    elif c == 'sendfile':
+        args = [x for x in a[1:] if x != '--dry']
+        if len(args) < 2:
+            raise SystemExit('用法：wx sendfile 名字 文件路径 [--dry]（文件是 mini 上的本地路径）')
+        r = sendfile(args[0], os.path.expanduser(' '.join(args[1:])), dry='--dry' in a)
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'read':
         r = agent('read', b64(a[1]), timeout=90)

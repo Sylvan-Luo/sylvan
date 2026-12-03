@@ -14,6 +14,7 @@ description: 用户的微信（Windows 笔记本上的微信 4.x）：看谁私�
 ~/tools/wechat/wx read 名字          # 读这个私聊屏幕上最近的消息（会标成已读，先跟用户说一声）
 ~/tools/wechat/wx send 名字 内容 --dry   # 试填，不发
 ~/tools/wechat/wx send 名字 内容     # 真发
+~/tools/wechat/wx sendfile 名字 文件  # 给私聊发一个文件（mini 上的本地路径，自动推到笔记本再发；--dry 只粘贴不发）
 ```
 
 ## 发消息的规矩（必须遵守）
