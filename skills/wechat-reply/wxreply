@@ -1,0 +1,52 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""wxreply — 给微信好友「说人话」地回复（读准对方说了啥 → 起草 → 确认 → 发）
+
+它把两件事串起来，发送仍走已验证的 wx send（每次发送前要用户确认）：
+  wxreply who                   谁在等回复（未读私聊；= wxr unread）
+  wxreply ctx 名字 [N]           读和某人最近 N 条消息，供你理解后起草（默认 25；= wxr read）
+  wxreply draft 名字 内容 [--dry] 把拟好的回复先试填进输入框、截图、不发送（= wx send --dry，强烈建议先走这步）
+  wxreply send 名字 内容          确认后真正发送（= wx send；发送前务必已把收件人+原文给用户看过并得到同意）
+
+写回复的要求见技能说明 ~/.claude/skills/wechat-reply/SKILL.md：说人话、给到对方要的东西、
+别套话别客服腔、别暴露 AI 痕迹、群聊不发。
+"""
+import sys, os, subprocess
+
+HOME = os.path.expanduser('~')
+WXR = os.path.join(HOME, 'tools', 'wechat-read', 'wxr')
+WX = os.path.join(HOME, 'tools', 'wechat', 'wx')
+
+
+def passthru(cmd, args):
+    r = subprocess.run([sys.executable, cmd] + args)
+    sys.exit(r.returncode)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ('-h', '--help', 'help'):
+        print(__doc__); return
+    c = a[0]
+    if c == 'who':
+        passthru(WXR, ['unread'] + [x for x in a[1:] if x.startswith('--')])
+    elif c == 'ctx':
+        if len(a) < 2:
+            raise SystemExit('用法：wxreply ctx 名字 [N]')
+        nums = [x for x in a[2:] if x.isdigit()]
+        passthru(WXR, ['read', a[1]] + (nums[:1] or ['25']) + [x for x in a[2:] if x.startswith('--')])
+    elif c == 'draft':
+        rest = [x for x in a[2:] if x != '--dry']
+        if len(a) < 3 or not rest:
+            raise SystemExit('用法：wxreply draft 名字 内容')
+        passthru(WX, ['send', a[1], ' '.join(rest), '--dry'])
+    elif c == 'send':
+        if len(a) < 3:
+            raise SystemExit('用法：wxreply send 名字 内容（发送前先把收件人+原文给用户确认）')
+        passthru(WX, ['send', a[1], ' '.join(a[2:])])
+    else:
+        print(__doc__)
+
+
+if __name__ == '__main__':
+    main()

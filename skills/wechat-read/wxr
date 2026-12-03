@@ -1,0 +1,182 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""wxr — 直接从微信本地数据库读消息（经 tsx 在用户 Windows 笔记本上运行 wxread.py）
+
+  wxr who                   当前登录账号 / 密钥是否就绪
+  wxr unread [--all]        未读会话（默认只私聊；--all 含群聊/公众号）
+  wxr recent [N] [--all]    最近 N 个会话（默认 30）
+  wxr read 名字 [N] [--all]  读某人最近 N 条消息（名字=备注/昵称/微信号/wxid；默认 20）
+  wxr search 关键词 [N]      在私聊消息里搜关键词
+  wxr keys [--rescan]       扫描/校验数据库密钥（一般自动完成，不用手动跑）
+  wxr raw <子命令> …         直接把参数透传给笔记本上的 wxread（调试用，输出原始 JSON）
+
+说明：只读本机本人账号的数据库，解密出的临时文件用完即删，密钥只留在笔记本。
+读的是“已经收到并落库”的消息，准确且带完整正文；要读某人全文时它比截图 OCR 更准。
+"""
+import sys, os, json, time, base64, subprocess, shutil
+
+os.environ.setdefault('WX_TZ', 'Asia/Shanghai')
+os.environ['TZ'] = os.environ['WX_TZ']
+try:
+    time.tzset()
+except Exception:
+    pass
+
+HOME = os.path.expanduser('~')
+TOOL = os.path.dirname(os.path.realpath(__file__))
+HOST = os.environ.get('WX_HOST', 'mac')
+WDIR = r'C:\Users\<WinUser>\AppData\Local\ClaudeWx'
+PY = r'C:\Users\<WinUser>\AppData\Local\Programs\Python\Python310\python.exe'
+STATE = os.path.join(HOME, '.local', 'state', 'wechat')
+PUSHMARK = os.path.join(STATE, 'wxread_pushed.sha')
+
+
+def tsx_bin():
+    for p in (os.path.join(HOME, 'claude-ui', 'shim', 'tsx'), shutil.which('tsx') or '', os.path.join(HOME, '.local', 'bin', 'tsx')):
+        if p and os.path.exists(p):
+            return p
+    return 'tsx'
+
+
+def tsx(*args, timeout=120):
+    r = subprocess.run([tsx_bin()] + list(args), capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout, r.stderr
+
+
+def ensure_code():
+    import hashlib
+    files = [os.path.join(TOOL, 'win', f) for f in ('wxread.py', 'wxcrypt.py')]
+    h = hashlib.sha1(b''.join(open(f, 'rb').read() for f in files)).hexdigest()
+    try:
+        if open(PUSHMARK).read().strip() == h:
+            return
+    except Exception:
+        pass
+    tsx('sh', HOST, "New-Item -ItemType Directory -Force '%s' | Out-Null" % WDIR)
+    rc, out, err = tsx('push', HOST, '-f', *files, '-d', WDIR)
+    if rc != 0:
+        raise SystemExit('推送脚本到笔记本失败：' + (err or out))
+    os.makedirs(STATE, exist_ok=True)
+    open(PUSHMARK, 'w').write(h)
+
+
+def run(*args, timeout=180):
+    ensure_code()
+    ps = ("$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; chcp 65001 >$null; "
+          "& '%s' -X utf8 wxread.py %s" % (PY, ' '.join(args)))
+    rc, out, err = tsx('sh', HOST, '--timeout', str(timeout), '--cwd', WDIR, ps, timeout=timeout + 40)
+    lines = [l for l in out.strip().splitlines() if l.strip().startswith('{')]
+    if not lines:
+        raise SystemExit('笔记本上执行失败：' + (err or out).strip()[-800:])
+    return json.loads(lines[-1])
+
+
+def b64(s):
+    return base64.b64encode(s.encode('utf-8')).decode()
+
+
+def hhmm(ts):
+    if not ts:
+        return ''
+    d = time.time() - ts
+    lt = time.localtime(ts)
+    if d < 86400 and time.localtime().tm_mday == lt.tm_mday:
+        return time.strftime('%H:%M', lt)
+    if d < 7 * 86400:
+        return time.strftime('%m-%d %H:%M', lt)
+    return time.strftime('%Y-%m-%d %H:%M', lt)
+
+
+KIND = {'group': '群', 'official': '公众号', 'private': ''}
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ('-h', '--help', 'help'):
+        print(__doc__); return
+    c = a[0]
+
+    if c == 'raw':
+        r = run(*a[1:])
+        print(json.dumps(r, ensure_ascii=False, indent=1)); return
+
+    if c == 'who':
+        r = run('who')
+        if not r.get('ok'):
+            print(r.get('msg')); return
+        print('账号：', r['account'])
+        print('密钥：', '就绪（%d 个库）' % r['db_count'] if r['keys_ready'] else '未就绪（第一次读会自动扫描）')
+        return
+
+    if c == 'keys':
+        r = run('keys', *(['--rescan'] if '--rescan' in a else []), timeout=120)
+        print('账号 %s：%s' % (r.get('account'), '拿到 %d 个库的密钥' % r['db_count'] if r.get('ok') else r.get('msg', '失败')))
+        return
+
+    if c in ('unread', 'recent'):
+        args = ['--all'] if '--all' in a else []
+        if c == 'recent':
+            nums = [x for x in a[1:] if x.isdigit()]
+            r = run('recent', *(nums[:1]), *args)
+        else:
+            r = run('unread', *args)
+        if not r.get('ok'):
+            print(r.get('msg')); return
+        ss = r['sessions']
+        if not ss:
+            print('没有未读的私聊' if c == 'unread' else '没有会话'); return
+        for x in ss:
+            tag = KIND.get(x['kind'], '')
+            head = '%s%s' % ('[%s] ' % tag if tag else '', x['name'])
+            unread = '  🔴%d' % x['unread'] if x['unread'] else ''
+            sd = ('%s：' % x['sender_name']) if (x['kind'] == 'group' and x['sender_name']) else ''
+            print('%-5s %s%s' % (hhmm(x['ts']), head, unread))
+            if x['preview']:
+                print('        %s%s' % (sd, x['preview'][:60]))
+        return
+
+    if c == 'read':
+        args = [x for x in a[1:] if not x.startswith('--')]
+        if not args:
+            raise SystemExit('用法：wxr read 名字 [N] [--all]')
+        name = args[0]
+        nums = [x for x in args[1:] if x.isdigit()]
+        extra = ['--all'] if '--all' in a else []
+        r = run('read', b64(name), *(nums[:1]), *extra)
+        if not r.get('ok'):
+            print(r.get('msg'))
+            if r.get('candidates'):
+                print('可能是：', '、'.join(r['candidates']))
+            return
+        print('【%s】%s' % (r['name'], '（群聊）' if r.get('is_group') else ''))
+        if not r['messages']:
+            print(r.get('msg', '（没有消息）')); return
+        for m in r['messages']:
+            if m['who'] == 'me':
+                tag = '我'
+            elif r.get('is_group') and m['sender']:
+                tag = m['sender']
+            else:
+                tag = r['name']
+            print('%-5s %s：%s' % (hhmm(m['ts']), tag, m['text']))
+        return
+
+    if c == 'search':
+        args = [x for x in a[1:] if not x.startswith('--')]
+        if not args:
+            raise SystemExit('用法：wxr search 关键词 [N]')
+        nums = [x for x in args[1:] if x.isdigit()]
+        r = run('search', b64(args[0]), *(nums[:1]), timeout=240)
+        if not r.get('ok'):
+            print(r.get('msg')); return
+        if not r['hits']:
+            print('没搜到'); return
+        for h in r['hits']:
+            print('%-11s %s：%s' % (hhmm(h['ts']), h['name'], h['text']))
+        return
+
+    print(__doc__)
+
+
+if __name__ == '__main__':
+    main()
