@@ -1,0 +1,874 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""wxbot — 在微信里把 Claude 当成一个联系人聊天。
+
+通道：腾讯官方的「微信 ClawBot」（iLink Bot 接口，https://ilinkai.weixin.qq.com，扫码绑定，长轮询收消息，
+协议参照官方开源插件 @tencent-weixin/openclaw-weixin，MIT）。
+执行：消息转给本机的 Claude 会话台（~/claude-ui，unix socket），所以微信里开的会话在会话台网页上也能看到、接着聊。
+
+用法见 README.md；`wxbot help` 列出命令。只用 Python 标准库（二维码图片用 segno，可选）。
+"""
+import base64, hashlib, http.client, json, os, re, secrets, socket, subprocess, sys, threading, time
+import urllib.error, urllib.parse, urllib.request, uuid
+
+HOME = os.path.expanduser('~')
+STATE = os.environ.get('WXBOT_STATE') or os.path.join(HOME, '.local', 'state', 'wxbot')
+ACCOUNT = os.path.join(STATE, 'account.json')      # 登录凭证（600）
+STATEF = os.path.join(STATE, 'state.json')         # 当前会话、同步游标等
+LOGF = os.path.join(STATE, 'wxbot.log')
+INBOX = os.path.join(STATE, 'inbox')               # 微信发来的图片/文件
+UI_SOCK = os.path.join(HOME, 'claude-ui', 'run', 'ui.sock')
+UI_HDR = {'Host': '127.0.0.1:18765', 'X-CUI': '1', 'Content-Type': 'application/json'}
+
+BASE_URL = 'https://ilinkai.weixin.qq.com'
+CDN_URL = 'https://novac2c.cdn.weixin.qq.com/c2c'
+CHANNEL_VERSION = '2.4.10'                          # 对齐的官方插件版本
+CLIENT_VERSION = str((2 << 16) | (4 << 8) | 10)
+BASE_INFO = {'channel_version': CHANNEL_VERSION, 'bot_agent': 'wxbot/1.0'}
+TEXT_LIMIT = 3800
+STALE = -14
+
+PREAMBLE = ('（这条消息是用户从手机微信发来的，由 wxbot 转进本会话；你的每段文字回复都会发回他的微信。'
+            '用户多半不在电脑前：回复写短一些、先说结论；微信里能显示加粗、列表、代码块和简单表格，'
+            '不显示 LaTeX 公式和图片语法。要把文件或图片发到他微信，执行 `~/tools/wxbot/wxbot sendfile 路径`。）\n\n')
+
+HELP = ('可以直接发文字、语音、图片、文件，我会交给 mini 上的 Claude 去做。\n\n'
+        '命令：\n'
+        '/new  开一个新对话（后面可以直接跟第一句话）\n'
+        '/list  最近的对话\n'
+        '/use 3  切到列表里的第 3 个对话\n'
+        '/stop  打断正在做的事\n'
+        '/status  现在在哪个对话、忙不忙、额度\n'
+        '/help  这份说明\n\n'
+        '需要许可时我会问你：回 y 允许、a 本对话都允许、n 拒绝。')
+
+_lock = threading.RLock()
+
+
+def log(*a):
+    line = time.strftime('%m-%d %H:%M:%S ') + ' '.join(str(x) for x in a)
+    try:
+        with open(LOGF, 'a') as f:
+            f.write(line + '\n')
+    except OSError:
+        pass
+    if sys.stdout.isatty():
+        print(line)
+
+
+def jload(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def jsave(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp%d' % os.getpid()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+# ───────────────────────── 微信 iLink 接口 ─────────────────────────
+
+def _headers(token=None):
+    h = {'Content-Type': 'application/json', 'AuthorizationType': 'ilink_bot_token',
+         'X-WECHAT-UIN': base64.b64encode(str(secrets.randbits(32)).encode()).decode(),
+         'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': CLIENT_VERSION}
+    if token:
+        h['Authorization'] = 'Bearer ' + token
+    return h
+
+
+def ilink(endpoint, body=None, token=None, timeout=15, base=None, method='POST'):
+    url = (base or BASE_URL).rstrip('/') + '/' + endpoint
+    if method == 'GET':
+        req = urllib.request.Request(url, headers={'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': CLIENT_VERSION})
+    else:
+        b = dict(body or {})
+        if 'local_token_list' not in b:
+            b['base_info'] = BASE_INFO
+        req = urllib.request.Request(url, data=json.dumps(b).encode(), headers=_headers(token), method='POST')
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode('utf-8', 'replace') or '{}')
+
+
+def account():
+    return jload(ACCOUNT, None)
+
+
+def aes(data, key, decrypt=False):
+    """AES-128-ECB（PKCS7），用系统自带的 openssl。key 是 16 字节。"""
+    cmd = ['/usr/bin/openssl', 'enc', '-aes-128-ecb', '-nosalt', '-K', key.hex()] + (['-d'] if decrypt else [])
+    p = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode:
+        raise RuntimeError('openssl: ' + p.stderr.decode('utf-8', 'replace')[:200])
+    return p.stdout
+
+
+def parse_key(b64):
+    raw = base64.b64decode(b64 + '=' * (-len(b64) % 4))
+    if len(raw) == 16:
+        return raw
+    if len(raw) == 32:
+        return bytes.fromhex(raw.decode('ascii'))
+    raise ValueError('aes_key 长度不对：%d' % len(raw))
+
+
+def cdn_download(media, hexkey=None):
+    url = media.get('full_url') or (CDN_URL + '/download?encrypted_query_param=' + urllib.parse.quote(media.get('encrypt_query_param') or '', safe=''))
+    with urllib.request.urlopen(url, timeout=120) as r:
+        data = r.read()
+    if hexkey:
+        return aes(data, bytes.fromhex(hexkey), True)
+    if media.get('aes_key'):
+        return aes(data, parse_key(media['aes_key']), True)
+    return data
+
+
+def send_raw(acc, to, item, ctx):
+    body = {'msg': {'from_user_id': '', 'to_user_id': to, 'client_id': 'wxbot-' + uuid.uuid4().hex,
+                    'message_type': 2, 'message_state': 2, 'item_list': [item]}}
+    if ctx:
+        body['msg']['context_token'] = ctx
+    last = None
+    for attempt in range(3):
+        try:
+            r = ilink('ilink/bot/sendmessage', body, acc['token'], base=acc.get('base'))
+            if r.get('ret') in (None, 0):
+                return r
+            last = RuntimeError('sendmessage ret=%s %s' % (r.get('ret'), r.get('errmsg') or ''))
+            if r.get('ret') == STALE:
+                break
+        except (urllib.error.URLError, socket.timeout, OSError) as e:
+            last = e
+        time.sleep(1.5 * (attempt + 1))
+    raise last
+
+
+def split_text(text, limit=TEXT_LIMIT):
+    out, text = [], text.strip()
+    while len(text) > limit:
+        cut = text.rfind('\n\n', 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind('\n', 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        out.append(text[:cut].rstrip())
+        text = text[cut:].lstrip('\n')
+    if text:
+        out.append(text)
+    return out
+
+
+def send_text(text, acc=None, to=None, ctx=None):
+    acc = acc or account()
+    if not acc:
+        raise RuntimeError('还没有绑定微信（先运行 wxbot login）')
+    st = jload(STATEF, {})
+    to = to or acc['user']
+    ctx = ctx or (st.get('ctx') or {}).get(to)
+    for part in split_text(text):
+        send_raw(acc, to, {'type': 1, 'text_item': {'text': part}}, ctx)
+
+
+IMG_EXT = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp')
+VID_EXT = ('.mp4', '.mov', '.m4v')
+
+
+def send_file(path, caption='', acc=None, to=None, ctx=None, as_file=False):
+    acc = acc or account()
+    if not acc:
+        raise RuntimeError('还没有绑定微信（先运行 wxbot login）')
+    st = jload(STATEF, {})
+    to = to or acc['user']
+    ctx = ctx or (st.get('ctx') or {}).get(to)
+    with open(path, 'rb') as f:
+        plain = f.read()
+    if len(plain) > 100 * 1024 * 1024:
+        raise RuntimeError('文件超过 100 MB，微信发不了')
+    ext = os.path.splitext(path)[1].lower()
+    kind = 3 if as_file else 1 if ext in IMG_EXT else 2 if ext in VID_EXT else 3
+    key, filekey = secrets.token_bytes(16), secrets.token_hex(16)
+    cipher = aes(plain, key)
+    up = ilink('ilink/bot/getuploadurl', {
+        'filekey': filekey, 'media_type': kind, 'to_user_id': to, 'rawsize': len(plain),
+        'rawfilemd5': hashlib.md5(plain).hexdigest(), 'filesize': len(cipher), 'no_need_thumb': True, 'aeskey': key.hex()},
+        acc['token'], base=acc.get('base'))
+    url = (up.get('upload_full_url') or '').strip()
+    if not url:
+        if not up.get('upload_param'):
+            raise RuntimeError('拿不到上传地址：%s' % json.dumps(up, ensure_ascii=False)[:300])
+        url = CDN_URL + '/upload?encrypted_query_param=%s&filekey=%s' % (urllib.parse.quote(up['upload_param'], safe=''), filekey)
+    dl, err = None, None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, data=cipher, headers={'Content-Type': 'application/octet-stream'}, method='POST')
+            with urllib.request.urlopen(req, timeout=300) as r:
+                dl = r.headers.get('x-encrypted-param')
+            if dl:
+                break
+            err = RuntimeError('上传后没有返回下载参数')
+        except urllib.error.HTTPError as e:
+            err = RuntimeError('上传失败 %s %s' % (e.code, e.headers.get('x-error-message') or ''))
+            if 400 <= e.code < 500:
+                break
+        except (urllib.error.URLError, socket.timeout, OSError) as e:
+            err = e
+        time.sleep(2)
+    if not dl:
+        raise err
+    media = {'encrypt_query_param': dl, 'aes_key': base64.b64encode(key.hex().encode()).decode(), 'encrypt_type': 1}
+    if kind == 1:
+        item = {'type': 2, 'image_item': {'media': media, 'mid_size': len(cipher)}}
+    elif kind == 2:
+        item = {'type': 5, 'video_item': {'media': media, 'video_size': len(cipher)}}
+    else:
+        item = {'type': 4, 'file_item': {'media': media, 'file_name': os.path.basename(path), 'len': str(len(plain))}}
+    if caption:
+        send_text(caption, acc, to, ctx)
+    send_raw(acc, to, item, ctx)
+
+
+# ───────────────────────── 会话台接口 ─────────────────────────
+
+class _UC(http.client.HTTPConnection):
+    def __init__(self, timeout=None):
+        super().__init__('x', timeout=timeout)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(UI_SOCK)
+
+
+def ui(method, path, body=None, timeout=60):
+    c = _UC(timeout)
+    try:
+        c.request(method, path, json.dumps(body) if body is not None else None, UI_HDR)
+        return json.loads(c.getresponse().read() or b'{}')
+    finally:
+        c.close()
+
+
+# ───────────────────────── 桥 ─────────────────────────
+
+class Bridge:
+    def __init__(self):
+        self.acc = account()
+        self.st = jload(STATEF, {})
+        self.st.setdefault('ctx', {})
+        self.st.setdefault('cur', '')            # 当前微信对话对应的会话 id
+        self.st.setdefault('mine', [])           # 从微信开过的会话
+        self.st.setdefault('buf', '')
+        self.awaiting = {}                       # sid -> 发出消息的时间（等回复）
+        self.outbox = {}                         # sid -> [已写完、还没发到微信的文字]
+        self.sent_ids = {}                       # sid -> 已经转发过的条目 id
+        self.last_flush = {}
+        self.pending = {}                        # sid -> 等用户回答的许可/提问
+        self.listing = []
+        self.seen = []
+        self.typing_ticket = None
+        self.paused_until = 0
+
+    @property
+    def user(self):
+        return self.acc['user']
+
+    def save(self):
+        with _lock:
+            jsave(STATEF, self.st)
+
+    # —— 发到微信 ——
+    def say(self, text):
+        try:
+            send_text(text, self.acc, self.user, self.st['ctx'].get(self.user))
+            return True
+        except Exception as e:
+            log('发微信失败', repr(e))
+            return False
+
+    def typing(self, on):
+        try:
+            if not self.typing_ticket:
+                r = ilink('ilink/bot/getconfig', {'ilink_user_id': self.user, 'context_token': self.st['ctx'].get(self.user)},
+                          self.acc['token'], timeout=10, base=self.acc.get('base'))
+                self.typing_ticket = r.get('typing_ticket')
+            if self.typing_ticket:
+                ilink('ilink/bot/sendtyping', {'ilink_user_id': self.user, 'typing_ticket': self.typing_ticket, 'status': 1 if on else 2},
+                      self.acc['token'], timeout=10, base=self.acc.get('base'))
+        except Exception:
+            self.typing_ticket = None
+
+    def typing_loop(self):
+        was = False
+        while True:
+            time.sleep(6)
+            busy = bool(self.awaiting) and not self.pending
+            if busy or was:
+                self.typing(busy)
+            was = busy
+
+    # —— 收微信 ——
+    def poll_loop(self):
+        fails, timeout = 0, 40
+        while True:
+            if time.time() < self.paused_until:
+                time.sleep(30)
+                continue
+            try:
+                r = ilink('ilink/bot/getupdates', {'get_updates_buf': self.st.get('buf') or ''}, self.acc['token'],
+                          timeout=timeout, base=self.acc.get('base'))
+            except (socket.timeout, TimeoutError):
+                continue
+            except Exception as e:
+                if 'timed out' in repr(e):
+                    continue
+                fails += 1
+                log('getupdates 出错', repr(e))
+                time.sleep(30 if fails % 3 == 0 else 2)
+                continue
+            if r.get('longpolling_timeout_ms'):
+                timeout = r['longpolling_timeout_ms'] / 1000.0 + 5
+            code = r.get('errcode') or r.get('ret') or 0
+            if code:
+                if code == STALE:
+                    log('登录已失效（-14）：需要重新扫码 wxbot login。一小时后再试。')
+                    self.st['stale'] = time.time()
+                    self.save()
+                    self.paused_until = time.time() + 3600
+                    continue
+                fails += 1
+                log('getupdates 返回错误', code, r.get('errmsg'))
+                time.sleep(30 if fails % 3 == 0 else 2)
+                continue
+            fails = 0
+            if self.st.pop('stale', None):
+                self.save()
+            if r.get('get_updates_buf'):
+                self.st['buf'] = r['get_updates_buf']
+                self.save()
+            for m in r.get('msgs') or []:
+                try:
+                    self.inbound(m)
+                except Exception as e:
+                    log('处理消息出错', repr(e))
+                    self.say('这条消息没处理成功：%s' % str(e)[:200])
+
+    def inbound(self, m):
+        if m.get('message_type') == 2 or m.get('group_id'):
+            return
+        frm = m.get('from_user_id') or ''
+        mid = str(m.get('message_id') or m.get('client_id') or '')
+        if mid:
+            if mid in self.seen:
+                return
+            self.seen = (self.seen + [mid])[-200:]
+        if frm != self.user:
+            log('忽略非绑定用户的消息', frm[:12])
+            return
+        if m.get('context_token'):
+            self.st['ctx'][frm] = m['context_token']
+            self.st['ctx_at'] = time.time()
+            self.save()
+        text, images, files = [], [], []
+        for it in m.get('item_list') or []:
+            t = it.get('type')
+            ref = (it.get('ref_msg') or {})
+            if ref.get('title') or ((ref.get('message_item') or {}).get('text_item') or {}).get('text'):
+                text.append('（引用：%s）' % (ref.get('title') or ref['message_item']['text_item']['text'])[:500])
+            if t == 1:
+                text.append((it.get('text_item') or {}).get('text') or '')
+            elif t == 3:
+                v = it.get('voice_item') or {}
+                text.append(v.get('text') or '（一条语音，微信没有给出转写文字）')
+            elif t in (2, 4, 5):
+                try:
+                    p = self.fetch_media(it)
+                except Exception as e:
+                    log('下载附件失败', repr(e))
+                    text.append('（有一个附件没能下载下来）')
+                    continue
+                if t == 2 and os.path.getsize(p) <= 4 * 1024 * 1024:
+                    with open(p, 'rb') as f:
+                        data = f.read()
+                    mt = 'image/png' if data[:4] == b'\x89PNG' else 'image/gif' if data[:3] == b'GIF' else 'image/webp' if data[8:12] == b'WEBP' else 'image/jpeg'
+                    images.append({'type': mt, 'data': base64.b64encode(data).decode()})
+                files.append(p)
+        text = '\n'.join(x for x in text if x).strip()
+        log('收到', repr(text[:80]), '图片%d 文件%d' % (len(images), len(files)))
+        if not text and not files:
+            return
+        self.dispatch(text, images, files)
+
+    def fetch_media(self, it):
+        t = it['type']
+        os.makedirs(INBOX, exist_ok=True)
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        if t == 2:
+            img = it.get('image_item') or {}
+            data = cdn_download(img.get('media') or {}, img.get('aeskey'))
+            ext = '.png' if data[:4] == b'\x89PNG' else '.gif' if data[:3] == b'GIF' else '.webp' if data[8:12] == b'WEBP' else '.jpg'
+            name = 'wx-%s%s' % (stamp, ext)
+        elif t == 4:
+            fi = it.get('file_item') or {}
+            data = cdn_download(fi.get('media') or {})
+            name = re.sub(r'[\x00-\x1f/\\:]', '_', fi.get('file_name') or 'file.bin')[-120:]
+        else:
+            data = cdn_download((it.get('video_item') or {}).get('media') or {})
+            name = 'wx-%s.mp4' % stamp
+        base, ext = os.path.splitext(name)
+        path, i = os.path.join(INBOX, name), 2
+        while os.path.exists(path):
+            path = os.path.join(INBOX, '%s (%d)%s' % (base, i, ext))
+            i += 1
+        with open(path, 'wb') as f:
+            f.write(data)
+        return path
+
+    # —— 命令与转发 ——
+    def dispatch(self, text, images, files):
+        cur = self.st.get('cur')
+        pend = self.pending.get(cur)
+        low = text.strip().lower()
+        cmd, _, arg = text.strip().partition(' ')
+        cmd = cmd.lower()
+        if cmd in ('/help', '/帮助', '帮助'):
+            return self.say(HELP)
+        if cmd in ('/stop', '/停', '停', '停止') and not arg:
+            if cur:
+                r = ui('POST', '/api/interrupt', {'sid': cur})
+                self.pending.pop(cur, None)
+                return self.say('已打断。' if r.get('ok') else '这个对话现在没有在运行。')
+            return self.say('现在没有对话。')
+        if cmd in ('/status', '/状态') and not arg:
+            return self.say(self.status_text())
+        if cmd in ('/list', '/会话', '/对话') and not arg:
+            return self.say(self.list_text())
+        if cmd in ('/use', '/切换', '/切到'):
+            return self.use(arg.strip())
+        if cmd in ('/new', '/新对话', '新对话'):
+            self.st['cur'] = ''
+            self.save()
+            if not arg.strip() and not files:
+                return self.say('好，下一条消息开始一个新对话。')
+            text = arg.strip()
+            cur = ''
+            pend = None
+        if pend:
+            return self.answer(cur, pend, text)
+        self.forward(cur, text, images, files)
+
+    def forward(self, sid, text, images, files):
+        body = {'text': text, 'images': images, 'files': [f for f in files], 'steer': True}
+        new = not sid
+        if new or sid not in self.st['mine']:
+            body['text'] = PREAMBLE + text
+        if sid:
+            body['sid'] = sid
+        else:
+            body['cwd'] = HOME
+            body['mode'] = 'auto'
+        try:
+            r = ui('POST', '/api/send', body)
+        except Exception as e:
+            log('会话台连不上', repr(e))
+            return self.say('mini 上的会话台没有响应，消息没送到。过一两分钟再发一次；一直不行就到电脑上看看。')
+        if r.get('error') or not r.get('sid'):
+            return self.say('没送到：%s' % (r.get('error') or '未知错误'))
+        sid = r['sid']
+        if sid not in self.st['mine']:
+            self.st['mine'] = (self.st['mine'] + [sid])[-200:]
+        if new:
+            title = '微信：' + (re.sub(r'\s+', ' ', text)[:40] or '图片/文件')
+            try:
+                ui('POST', '/api/rename', {'sid': sid, 'title': title})
+            except Exception:
+                pass
+        self.st['cur'] = sid
+        self.save()
+        self.awaiting[sid] = time.time()
+        threading.Thread(target=self.typing, args=(True,), daemon=True).start()
+
+    def sessions(self):
+        return [s for s in ui('GET', '/api/sessions').get('sessions', [])]
+
+    def list_text(self):
+        try:
+            ss = self.sessions()[:12]
+        except Exception:
+            return '会话台没有响应。'
+        self.listing = [s.get('sid') or s.get('id') for s in ss]
+        if not ss:
+            return '还没有对话。'
+        lines = []
+        for i, s in enumerate(ss, 1):
+            sid = s.get('sid') or s.get('id')
+            mark = '👉' if sid == self.st.get('cur') else ''
+            stt = {'busy': '（进行中）', 'waiting': '（等你）'}.get(s.get('status'), '')
+            lines.append('%d. %s%s%s' % (i, mark, (s.get('title') or '（无标题）')[:36], stt))
+        return '最近的对话（电脑上开的也在内）：\n' + '\n'.join(lines) + '\n\n回 /use 序号 切过去，/new 开新的。'
+
+    def use(self, arg):
+        if not arg.isdigit() or not self.listing or not (1 <= int(arg) <= len(self.listing)):
+            return self.say('先发 /list 看序号，再发「/use 序号」。')
+        sid = self.listing[int(arg) - 1]
+        self.st['cur'] = sid
+        self.save()
+        tail = ''
+        try:
+            snap = ui('GET', '/api/session?id=' + sid)
+            title = (snap.get('state') or {}).get('title') or ''
+            last = next((it.get('text', '') for it in reversed(snap.get('items') or []) if it.get('k') == 'text' and not it.get('gone')), '')
+            if last:
+                tail = '\n\n它最后说的是：\n' + (last if len(last) < 600 else '…' + last[-600:])
+            for it in (snap.get('items') or [])[-30:]:
+                if it.get('k') == 'perm' and not it.get('resolved'):
+                    self.ask(sid, it)
+        except Exception:
+            title = ''
+        self.say('已切到：%s%s' % (title or sid[:8], tail))
+
+    def status_text(self):
+        cur = self.st.get('cur')
+        out = []
+        try:
+            data = ui('GET', '/api/sessions')
+        except Exception:
+            return '会话台没有响应。'
+        if cur:
+            s = next((x for x in data.get('sessions', []) if (x.get('sid') or x.get('id')) == cur), {})
+            stt = {'busy': '正在做', 'waiting': '在等你回答', 'idle': '空闲', 'starting': '启动中'}.get(s.get('status'), '没在运行（发消息会接着聊）')
+            out.append('当前对话：%s\n状态：%s%s' % (s.get('title') or cur[:8], stt, ('：' + s['activity']) if s.get('activity') else ''))
+        else:
+            out.append('当前没有对话，直接发消息就会新开一个。')
+        busy = [x for x in data.get('sessions', []) if x.get('status') in ('busy', 'waiting')]
+        if busy:
+            out.append('mini 上正在跑的对话 %d 个。' % len(busy))
+        for k, name in (('five_hour', '5 小时额度'), ('seven_day', '本周额度')):
+            v = (data.get('rate') or {}).get(k)
+            if isinstance(v, dict) and v.get('used') is not None:
+                u = v['used']
+                out.append('%s：已用 %d%%' % (name, round(u * 100 if u <= 1 else u)))
+        return '\n'.join(out)
+
+    # —— 许可 / 提问 ——
+    def ask(self, sid, it):
+        if it.get('resolved') or it.get('k') != 'perm':
+            return
+        kind, inp = it.get('kind'), it.get('input') or {}
+        if kind == 'ask':
+            qs = inp.get('questions') or []
+            p = {'kind': 'ask', 'rid': it['rid'], 'input': inp, 'qs': qs, 'i': 0, 'answers': {}}
+            self.pending[sid] = p
+            return self.ask_q(p)
+        if kind == 'plan':
+            self.pending[sid] = {'kind': 'plan', 'rid': it['rid'], 'input': inp}
+            plan = str(inp.get('plan') or '')
+            return self.say('📋 Claude 提交了一份计划，等你批准：\n\n%s\n\n回 y 批准；要改就直接写修改意见。' % plan[:6000])
+        self.pending[sid] = {'kind': 'perm', 'rid': it['rid'], 'input': inp, 'always': bool(it.get('canAlways'))}
+        detail = it.get('desc') or ''
+        for k in ('command', 'file_path', 'url', 'prompt', 'path'):
+            if inp.get(k):
+                detail = (detail + '\n' if detail else '') + str(inp[k])[:800]
+                break
+        if not detail:
+            detail = json.dumps(inp, ensure_ascii=False)[:600]
+        self.say('🔐 需要你许可：%s\n%s\n\n回 y 允许%s，n 拒绝（也可以直接写不允许的理由）。'
+                 % (it.get('tool'), detail, '，a 本对话同类操作都允许' if it.get('canAlways') else ''))
+
+    def ask_q(self, p):
+        q = p['qs'][p['i']]
+        opts = q.get('options') or []
+        lines = ['❓ %s%s' % (q.get('question') or '', '（第 %d/%d 问）' % (p['i'] + 1, len(p['qs'])) if len(p['qs']) > 1 else '')]
+        for n, o in enumerate(opts, 1):
+            lines.append('%d. %s%s' % (n, o.get('label'), ('：' + o['description']) if o.get('description') else ''))
+        lines.append('\n回序号%s，或者直接写你的回答。' % ('（可多选，如 1,3）' if q.get('multiSelect') else ''))
+        self.say('\n'.join(lines))
+
+    def answer(self, sid, p, text):
+        t = text.strip()
+        low = t.lower()
+        if p['kind'] == 'ask':
+            q = p['qs'][p['i']]
+            opts = q.get('options') or []
+            nums = re.findall(r'\d+', t) if re.fullmatch(r'[\d\s,，、]+', t) else []
+            picked = [opts[int(n) - 1]['label'] for n in nums if 1 <= int(n) <= len(opts)]
+            if nums and not picked:
+                return self.say('没有这个序号，再回一次。')
+            if picked and not q.get('multiSelect'):
+                picked = picked[:1]
+            p['answers'][q.get('question') or ''] = ', '.join(picked) if picked else t
+            p['i'] += 1
+            if p['i'] < len(p['qs']):
+                return self.ask_q(p)
+            body = {'sid': sid, 'rid': p['rid'], 'behavior': 'allow', 'updatedInput': dict(p['input'], answers=p['answers'])}
+        elif low in ('y', 'yes', '好', '可以', '允许', '批准', '同意', 'ok', '行', '是'):
+            body = {'sid': sid, 'rid': p['rid'], 'behavior': 'allow'}
+        elif low in ('a', 'always', '都允许', '总是允许') and p.get('always'):
+            body = {'sid': sid, 'rid': p['rid'], 'behavior': 'allow', 'always': True}
+        elif low in ('n', 'no', '不', '不行', '拒绝', '不允许', '不可以'):
+            body = {'sid': sid, 'rid': p['rid'], 'behavior': 'deny'}
+        else:
+            body = {'sid': sid, 'rid': p['rid'], 'behavior': 'deny', 'message': '用户没有同意，他说：' + t}
+        self.pending.pop(sid, None)
+        try:
+            r = ui('POST', '/api/perm', body)
+        except Exception as e:
+            return self.say('没送到会话台：%s' % str(e)[:100])
+        if not r.get('ok'):
+            return self.say('这个请求已经不在等了（可能已在电脑上处理，或者已取消）。你刚才这句话没有发给 Claude，需要的话再发一次。')
+        self.awaiting[sid] = time.time()
+
+    # —— 听会话台 ——
+    def relevant(self, sid):
+        return sid in self.awaiting or sid == self.st.get('cur')
+
+    def flush(self, sid):
+        texts = self.outbox.pop(sid, [])
+        if texts:
+            self.last_flush[sid] = time.time()
+            self.say('\n\n'.join(texts))
+
+    def final_text(self, sid, it):
+        if it.get('gone') or not (it.get('text') or '').strip():
+            return
+        done = self.sent_ids.setdefault(sid, set())
+        if it['id'] in done:
+            return
+        done.add(it['id'])
+        self.outbox.setdefault(sid, []).append(it['text'].strip())
+        if time.time() - self.last_flush.get(sid, 0) > 20:        # 做得久的任务：中途的说明也陆续发，但不刷屏
+            self.flush(sid)
+
+    def on_event(self, ev):
+        sid, op = ev.get('sid'), ev.get('op')
+        if not sid or not self.relevant(sid):
+            return
+        it = ev.get('item') or {}
+        if op in ('add', 'upd'):
+            k = it.get('k')
+            if k == 'text' and not it.get('streaming'):
+                self.final_text(sid, it)
+            elif k == 'perm' and op == 'add':
+                self.flush(sid)
+                self.ask(sid, it)
+            elif k == 'perm' and it.get('resolved'):
+                p = self.pending.get(sid)
+                if p and p.get('rid') == it.get('rid'):
+                    self.pending.pop(sid, None)       # 在电脑上处理掉了
+            elif k == 'note' and op == 'add' and (it.get('text') or '').startswith(('出错了', '消息没有发出去')):
+                self.outbox.setdefault(sid, []).append('⚠️ ' + it['text'])
+        elif op == 'state':
+            status = (ev.get('state') or {}).get('status')
+            if status == 'idle':
+                self.flush(sid)
+                if self.awaiting.pop(sid, None) is not None:
+                    self.typing(False)
+            elif status == 'off':
+                self.awaiting.pop(sid, None)
+
+    def catchup(self):
+        """刚启动或和会话台重连后：等回复期间漏掉的结尾补发。"""
+        for sid in list(self.awaiting):
+            try:
+                snap = ui('GET', '/api/session?id=' + sid)
+            except Exception:
+                continue
+            items = snap.get('items') or []
+            if (snap.get('state') or {}).get('status') in ('idle', 'off'):
+                last_user = max([i for i, it in enumerate(items) if it.get('k') == 'user'] or [-1])
+                for it in items[last_user + 1:]:
+                    if it.get('k') == 'text' and not it.get('streaming'):
+                        self.final_text(sid, it)
+                self.flush(sid)
+                self.awaiting.pop(sid, None)
+            for it in items[-30:]:
+                if it.get('k') == 'perm' and not it.get('resolved') and sid not in self.pending:
+                    self.ask(sid, it)
+
+    def event_loop(self):
+        while True:
+            try:
+                c = _UC(None)
+                c.request('GET', '/api/events?ops=add,upd,state', None, UI_HDR)
+                r = c.getresponse()
+                self.catchup()
+                for line in r:
+                    if line.startswith(b'data: '):
+                        try:
+                            self.on_event(json.loads(line[6:]))
+                        except Exception as e:
+                            log('处理事件出错', repr(e))
+                log('会话台事件流断了，重连')
+            except Exception as e:
+                log('会话台连不上 %r，5 秒后重试' % e)
+            time.sleep(5)
+
+    def run(self):
+        log('启动 pid %d，绑定用户 %s…' % (os.getpid(), self.user[:10]))
+        threading.Thread(target=self.event_loop, daemon=True).start()
+        threading.Thread(target=self.typing_loop, daemon=True).start()
+        self.poll_loop()
+
+
+# ───────────────────────── 命令行 ─────────────────────────
+
+def cmd_login(args):
+    """扫码绑定。二维码存成 STATE/qr.png（和 qr.txt 里的链接）；每次换新二维码时执行 --on-qr 给的命令。
+    手机上若显示一串数字要求输入，把数字写进 STATE/verify_code。"""
+    hook = args[args.index('--on-qr') + 1] if '--on-qr' in args else None
+    os.makedirs(STATE, exist_ok=True)
+    os.chmod(STATE, 0o700)
+    old = account()
+
+    def new_qr():
+        r = ilink('ilink/bot/get_bot_qrcode?bot_type=3', {'local_token_list': [old['token']] if old else []})
+        url = r['qrcode_img_content']
+        with open(os.path.join(STATE, 'qr.txt'), 'w') as f:
+            f.write(url + '\n')
+        png = os.path.join(STATE, 'qr.png')
+        try:
+            import segno
+            segno.make(url, error='m').save(png, scale=10, border=3)
+        except ImportError:
+            png = None
+            print('（没装 segno，生成不了二维码图片：pip3 install --user segno）')
+        print('二维码链接：%s\n二维码图片：%s' % (url, png), flush=True)
+        if hook:
+            subprocess.run(hook, shell=True)
+        return r['qrcode']
+
+    qr, base, code, refreshed = new_qr(), BASE_URL, None, 0
+    vf = os.path.join(STATE, 'verify_code')
+    if os.path.exists(vf):
+        os.remove(vf)
+    deadline = time.time() + 1500
+    while time.time() < deadline:
+        ep = 'ilink/bot/get_qrcode_status?qrcode=' + urllib.parse.quote(qr)
+        if code:
+            ep += '&verify_code=' + urllib.parse.quote(code)
+        try:
+            r = ilink(ep, method='GET', timeout=40, base=base)
+        except Exception:
+            time.sleep(1)
+            continue
+        s = r.get('status')
+        if s == 'scaned_but_redirect' and r.get('redirect_host'):
+            base = 'https://' + r['redirect_host']
+        elif s == 'need_verifycode':
+            print('手机上显示了一串数字：把它写进 %s' % vf, flush=True)
+            code = None
+            while not code and time.time() < deadline:
+                if os.path.exists(vf):
+                    code = open(vf).read().strip()
+                    os.remove(vf)
+                time.sleep(1)
+        elif s == 'scaned':
+            print('已扫码，等手机上确认…', flush=True)
+            code = None
+        elif s in ('expired', 'verify_code_blocked'):
+            refreshed += 1
+            if refreshed > 6:
+                print('二维码多次过期，停止。')
+                return 1
+            print('二维码过期，换一张…', flush=True)
+            qr, code = new_qr(), None
+        elif s == 'binded_redirect':
+            print('这个微信已经绑定过，沿用原来的登录。')
+            return 0
+        elif s == 'confirmed':
+            acc = {'token': r.get('bot_token'), 'bot': r.get('ilink_bot_id'), 'user': r.get('ilink_user_id'),
+                   'base': r.get('baseurl') or BASE_URL, 'at': time.strftime('%Y-%m-%d %H:%M:%S')}
+            if not acc['token'] or not acc['user']:
+                print('登录返回不完整：', {k: bool(v) for k, v in acc.items()})
+                return 1
+            jsave(ACCOUNT, acc)
+            st = jload(STATEF, {})
+            st.pop('stale', None)
+            st['buf'] = ''
+            jsave(STATEF, st)
+            print('绑定成功。')
+            return 0
+        time.sleep(1)
+    print('超时，没有完成扫码。')
+    return 1
+
+
+def cmd_status(args):
+    acc = account()
+    st = jload(STATEF, {})
+    if not acc:
+        print('还没有绑定微信：运行 wxbot login')
+        return 1
+    print('已绑定（%s）  机器人 %s' % (acc.get('at'), (acc.get('bot') or '')[:16]))
+    if st.get('stale'):
+        print('⚠️ 登录已失效（%s 发现），需要重新扫码：wxbot login' % time.strftime('%m-%d %H:%M', time.localtime(st['stale'])))
+    p = subprocess.run(['/bin/launchctl', 'print', 'gui/%d/com.user.wxbot' % os.getuid()], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    m = re.search(rb'\bpid = (\d+)', p.stdout)
+    print('后台服务：' + ('运行中 pid ' + m.group(1).decode() if m else '没在运行（launchctl kickstart gui/%d/com.user.wxbot）' % os.getuid()))
+    print('当前对话：%s' % (st.get('cur') or '（无）'))
+    if st.get('ctx_at'):
+        print('用户上次发消息：%s' % time.strftime('%m-%d %H:%M', time.localtime(st['ctx_at'])))
+    try:
+        with open(LOGF) as f:
+            print('—— 最近日志 ——\n' + ''.join(f.readlines()[-8:]), end='')
+    except OSError:
+        pass
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    c = a[0] if a else 'help'
+    if c == 'run':
+        os.makedirs(STATE, exist_ok=True)
+        while not account():
+            time.sleep(15)
+        Bridge().run()
+    elif c == 'login':
+        return cmd_login(a[1:])
+    elif c == 'status':
+        return cmd_status(a[1:])
+    elif c == 'send':
+        text = ' '.join(a[1:]) if len(a) > 1 else sys.stdin.read()
+        if not text.strip():
+            print('用法：wxbot send 文字   （或从标准输入读）')
+            return 2
+        send_text(text)
+        print('已发到用户微信。')
+    elif c == 'sendfile':
+        rest = [x for x in a[1:] if x != '--as-file']
+        if not rest:
+            print('用法：wxbot sendfile 路径 [说明文字] [--as-file]')
+            return 2
+        send_file(os.path.expanduser(rest[0]), ' '.join(rest[1:]), as_file='--as-file' in a)
+        print('已发到用户微信：%s' % os.path.basename(rest[0]))
+    elif c == 'logout':
+        for f in (ACCOUNT,):
+            if os.path.exists(f):
+                os.remove(f)
+        print('已删除本机保存的登录。微信里把 ClawBot 解绑请在手机上操作。')
+    else:
+        print(__doc__.strip() + '\n\n命令：\n'
+              '  wxbot login [--on-qr 命令]   扫码绑定微信\n'
+              '  wxbot status                 绑定、后台服务、最近日志\n'
+              '  wxbot send 文字               给用户的微信发一条消息（比如“做完了”）\n'
+              '  wxbot sendfile 路径 [说明]     把文件/图片发到用户微信（--as-file：图片也按文件发）\n'
+              '  wxbot run                    后台服务本体（由 LaunchAgent com.user.wxbot 启动）\n'
+              '  wxbot logout                 删除本机保存的登录')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main() or 0)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:
+        print('出错：%s' % e, file=sys.stderr)
+        sys.exit(1)

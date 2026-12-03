@@ -1,6 +1,6 @@
 # Sylvan 的 Claude Skills
 
-我和 Claude Code 一起做出来、日常在用的 skill 和小工具，共 8 个。
+我和 Claude Code 一起做出来、日常在用的 skill 和小工具，共 9 个。
 每个目录 `skills/<名字>/` 里：`SKILL.md` 是给 Claude 看的技能说明（什么时候用、怎么用），其余是这个 skill 用到的脚本、模板和说明文档。
 
 > 本仓库由 `skills-sync` 从我本机的工具箱自动同步（最近一次：2026-12-02），请不要直接在 GitHub 上改——改了会被下次同步覆盖。
@@ -18,6 +18,7 @@
 | [skills-sync](skills/skills-sync/) | skill + 工具 | 把用户自己做的 skill / 工具同步到 GitHub 公开仓库 Sylvan-Luo/sylvan（自动脱敏+隐私扫描）。用户说“传到 GitHub”“同步 skill 仓库”“GitHub 上的 skill 更新一下”“skill 仓库”时用；新建或修改任何工具/skill 后也要确认它已同步。 |
 | [toolbox](skills/toolbox/) | skill | 用户的工具箱总管。用户要“做一个工具 / 脚本 / 模板 / 自动化”、改进或修复已有工具、问“有哪些工具”、或者要做的事可能已经有现成工具时，先读这个。目录在 ~/tools，登记表 ~/tools/README.md。 |
 | [wechat](skills/wechat/) | skill + 工具 | 用户的微信（Windows 笔记本上的微信 4.x）：看谁私聊了我、读某个好友的最近消息、给某个好友发/回微信，以及微信私聊提醒（会话台网页右上角）不工作时排查。用户说“微信”“谁给我发消息了”“给 X 发微信/回复 X”“读一下 X 的消息”“微信提醒没反应”时用。群聊一律不发。 |
+| [wxbot](skills/wxbot/) | skill + 工具 | 手机接入 Claude：用户在微信里把 Claude 当联系人聊天（微信 ClawBot 通道，命令 wxbot），以及手机 Claude 应用的 Remote Control 常驻服务。用户说“微信里的 Claude / 微信机器人没反应、不回了”“重新扫码绑定微信机器人”“手机上连不上 mini / Claude 应用里看不到 Mac mini”时用；任何会话要把消息或文件发到用户手机微信时（“做完了微信告诉我”“发到我微信/手机上”）也用它的 wxbot send / sendfile。注意和 wechat 技能区分：wechat 是操作用户自己的微信号给别人发消息，这个是用户和 Claude 之间的专用通道。 |
 
 ## 怎么用到自己的 Claude Code 里
 

@@ -1,0 +1,6 @@
+#!/bin/zsh
+# wxbot login --on-qr 的钩子：把当前二维码图片放到用户电脑的「下载」里并打开（要在连着用户电脑的会话里运行）。
+src="${WXBOT_STATE:-$HOME/.local/state/wxbot}/qr.png"
+tmp="$(mktemp -d)/微信扫码-Claude.png"; cp "$src" "$tmp"
+tsx push mac -f "$tmp" -d "~/Downloads" || exit 1
+tsx sh mac '$p = Join-Path (New-Object -ComObject Shell.Application).NameSpace("shell:Downloads").Self.Path "微信扫码-Claude.png"; Start-Process $p'
