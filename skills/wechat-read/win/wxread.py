@@ -532,13 +532,17 @@ def cmd_read(db, query, n, include_all):
         return {'ok': True, 'name': disp, 'username': un, 'is_group': is_group, 'messages': [],
                 'msg': '还没有和「%s」的本地聊天记录' % disp}
     n2i = {row[0]: s(row[1]) for row in con.execute('select rowid,user_name from Name2Id')}
-    me = next((v for k, v in n2i.items() if False), None)
-    # me = Name2Id 里 is_session=0 的那个（账号本人）
+    # 识别账号本人：Name2Id 里 is_session=0 的那个；取不到就用账号目录名兜底
+    me = None
     try:
         for row in con.execute('select user_name from Name2Id where is_session=0 limit 1'):
             me = s(row[0])
     except Exception:
         pass
+    if not me:
+        acc = os.path.basename(os.path.dirname(db.dbroot))  # wxid_xxx_yyyy
+        m = re.match(r'(wxid_[0-9a-zA-Z]+)_[0-9a-f]+$', acc)
+        me = m.group(1) if m else acc
     rows = list(con.execute(
         'select local_type,real_sender_id,create_time,message_content from "%s" order by sort_seq desc limit ?' % table,
         (n,)))
