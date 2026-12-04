@@ -7,6 +7,7 @@
   wx send 名字 内容       给私聊好友发一条消息（群聊一律拒绝）。⚠ 先给用户看收件人和原文，用户确认了才执行
   wx send 名字 内容 --dry 只在输入框里试填、截图、再清空，不发送
   wx sendfile 名字 文件   给私聊好友发一个文件（文件是 mini 上的本地路径，自动推到笔记本再发）。--dry 只粘贴不发
+  wx addfriend 号 验证语 [备注] 加好友：搜微信号/手机号→名片→填验证语→发申请。⚠ 加好友前先给用户确认；--dry 只填好不发
   wx read 名字            打开这个私聊，读出屏幕上最近的消息（会把它标成已读）
   wx scan                 立刻读一次会话列表（调试用，打印每行识别结果）
   wx autoreopen on|off   微信被关到托盘/最小化时，是否在键鼠空闲时自动打开并放到最底层（默认 on）
@@ -349,6 +350,13 @@ def main():
         if len(args) < 2:
             raise SystemExit('用法：wx sendfile 名字 文件路径 [--dry]（文件是 mini 上的本地路径）')
         r = sendfile(args[0], os.path.expanduser(' '.join(args[1:])), dry='--dry' in a)
+        print(json.dumps(r, ensure_ascii=False, indent=1))
+    elif c == 'addfriend':
+        args = [x for x in a[1:] if not x.startswith('--')]
+        if len(args) < 2:
+            raise SystemExit('用法：wx addfriend 微信号/手机号 验证语 [备注] [--dry]（加好友前务必先给用户确认）')
+        extra = [b64(args[2])] if len(args) > 2 else []
+        r = agent('addfriend', b64(args[0]), b64(args[1]), *extra, *(['--dry'] if '--dry' in a else []), timeout=120)
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'read':
         r = agent('read', b64(a[1]), timeout=90)

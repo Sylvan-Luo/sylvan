@@ -883,6 +883,212 @@ def read_chat(name, n=12):
     return {'ok': True, 'chat': msg, 'messages': msgs[-n:]}
 
 
+# ---------------------------------------------------------------- 加好友
+def _proc_windows(h):
+    """和主窗口同进程、当前可见的顶层窗口（句柄, 类名）。"""
+    import win32process
+    _, pid = win32process.GetWindowThreadProcessId(h)
+    res = []
+    def cb(x, _):
+        try:
+            if win32gui.IsWindowVisible(x) and win32process.GetWindowThreadProcessId(x)[1] == pid:
+                res.append((x, win32gui.GetClassName(x)))
+        except Exception:
+            pass
+        return True
+    win32gui.EnumWindows(cb, None)
+    return res
+
+
+def _find_click(win, keywords, box=None, up=1, must=True):
+    """在某个窗口里 OCR 找含任一关键词的元素并点它（点中间）。返回命中的文字或 None。"""
+    img = L.capture(win)
+    l, t, r, b = win32gui.GetWindowRect(win)
+    rows = L.ocr(img, box=box, up=up)
+    for x, y, w, hh, txt in rows:
+        flat = txt.replace(' ', '')
+        for kw in keywords:
+            if kw in flat:
+                L.click(l + x + w / 2, t + y + hh / 2)
+                return txt
+    if must:
+        return None
+    return None
+
+
+def _shot(win, tag):
+    try:
+        L.capture(win).save(os.path.join(HERE, 'add_%s.png' % tag))
+    except Exception:
+        pass
+
+
+def _win_by_title(h, titles):
+    """同进程、可见、标题含任一关键词的顶层窗口句柄（最后出现的）。"""
+    import win32process
+    _, pid = win32process.GetWindowThreadProcessId(h)
+    res = []
+    def cb(x, _):
+        try:
+            if win32gui.IsWindowVisible(x) and win32process.GetWindowThreadProcessId(x)[1] == pid:
+                tt = win32gui.GetWindowText(x)
+                if any(k in tt for k in titles):
+                    res.append(x)
+        except Exception:
+            pass
+        return True
+    win32gui.EnumWindows(cb, None)
+    return res[-1] if res else 0
+
+
+def _click_in(win, keywords, exclude=(), must=True, right=False):
+    """在窗口里 OCR 找含任一关键词（且不含 exclude）的元素并点它。right=True 点其右侧输入区。"""
+    img = L.capture(win)
+    l, t = win32gui.GetWindowRect(win)[:2]
+    for x, y, w, hh, txt in L.ocr(img):
+        flat = txt.replace(' ', '')
+        if any(k in flat for k in keywords) and not any(e in flat for e in exclude):
+            if right:
+                L.click(l + x + w + 60, t + y + hh / 2)
+            else:
+                L.click(l + x + w / 2, t + y + hh / 2)
+            return txt
+    return None
+
+
+def _ocr_text(win):
+    return ''.join(t for *_, t in L.ocr(L.capture(win))).replace(' ', '')
+
+
+def add_friend(keyword, msg, remark='', dry=True, stage='send'):
+    """加好友：+ → 添加朋友 → 搜微信号/手机号 → 回车 → 名片“添加到通讯录” → 填验证信息 → 发送。
+    dry=True 到“填好验证信息”为止，不发送。每步存 add_*.png。返回 dict。
+    注意：名片/申请框这几步需要真实非好友目标才验证得到，首次真发请盯着截图确认。"""
+    h = L.find_main()
+    if not h:
+        return {'ok': False, 'msg': '没找到微信窗口'}
+    prev = win32gui.GetForegroundWindow()
+    open(BUSY, 'w').close()
+    global _WAS_HIDDEN
+    _WAS_HIDDEN = is_hidden(h)
+    try:
+        if _WAS_HIDDEN:
+            unhide(h); time.sleep(0.3)
+        if win32gui.IsIconic(h):
+            win32gui.ShowWindow(h, win32con.SW_RESTORE); time.sleep(0.5)
+        img = L.capture(h); lay = Layout(img, L.dpi_scale(h))
+        if lay.blank():
+            reopen_from_tray(h, to_back=False); time.sleep(0.4)
+            img = L.capture(h); lay = Layout(img, L.dpi_scale(h))
+            if lay.blank():
+                return {'ok': False, 'msg': '微信在托盘里、自动打开没成功，请手动点开微信再试'}
+        if lay.compact():
+            widen(h, lay.s); time.sleep(0.3)
+            img = L.capture(h); lay = Layout(img, L.dpi_scale(h))
+        s = lay.s
+        if not L.activate(h):
+            return {'ok': False, 'msg': '没能把微信切到前台'}
+        l, t, r, b = win32gui.GetWindowRect(h)
+
+        # 关掉可能残留的“添加朋友”窗口，保证从干净状态开始
+        old = _win_by_title(h, ['添加朋友'])
+        if old:
+            win32gui.PostMessage(old, win32con.WM_CLOSE, 0, 0); time.sleep(0.6)
+            L.activate(h)
+
+        # 1) 点列表上方的 “+”，弹出菜单
+        before = set(x for x, _ in _proc_windows(h))
+        L.click(l + lay.list_right - 26 * s, t + 55 * s)
+        time.sleep(0.8)
+        menu = [x for x, c in _proc_windows(h) if x not in before]
+        if not menu:
+            return {'ok': False, 'msg': '点“+”没弹出菜单（截图 add_1_menu.png）', 'stage': 'menu'}
+        _shot(menu[0], '1_menu')
+        # 菜单 3 项（发起群聊/添加朋友/写笔记），添加朋友是中间项：按几何位置直接点（OCR 太慢菜单会消失）
+        ml, mt, mr, mb = win32gui.GetWindowRect(menu[0])
+        L.click((ml + mr) / 2, mt + (mb - mt) * 0.5)
+        time.sleep(1.2)
+        if stage == 'menu':
+            return {'ok': True, 'stage': 'menu'}
+
+        # 2) 定位“添加朋友”窗口（标题），在搜索框里输入关键词，回车
+        dlg = _win_by_title(h, ['添加朋友']) or win32gui.GetForegroundWindow()
+        if not dlg or '添加朋友' not in win32gui.GetWindowText(dlg):
+            return {'ok': False, 'msg': '没打开“添加朋友”窗口', 'stage': 'menu'}
+        _shot(dlg, '2_addwin')
+        ld, td = win32gui.GetWindowRect(dlg)[:2]
+        if not _click_in(dlg, ['搜索微信号', '微信号或者手机号', '微信号', '手机号']):
+            # 兜底：点窗口上部中间（搜索框一般在标题下方）
+            lr = win32gui.GetWindowRect(dlg)
+            L.click((lr[0] + lr[2]) / 2 - 30, td + 100)
+        time.sleep(0.3)
+        L.set_clip(keyword); L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.4)
+        L.key(win32con.VK_RETURN); time.sleep(2.2)
+        _shot(dlg, '3_searched')
+        if stage == 'searched':
+            return {'ok': True, 'stage': 'searched'}
+
+        # 3) 搜索结果：名片在同一窗口下方。判断结果
+        txt = _ocr_text(dlg)
+        if any(k in txt for k in ('该用户不存在', '无法找到', '不存在', '无法通过')):
+            return {'ok': False, 'msg': '没搜到「%s」（可能号不对或对方设置了不可搜）' % keyword, 'stage': 'searched'}
+        if '发消息' in txt and '添加到通讯录' not in txt:
+            return {'ok': False, 'msg': '「%s」可能已经是好友了' % keyword, 'stage': 'profile'}
+        _shot(dlg, '4_profile')
+        if stage == 'profile':
+            return {'ok': True, 'stage': 'profile'}
+
+        # 4) 点“添加到通讯录”
+        addbtn = _click_in(dlg, ['添加到通讯录', '添加到通迅录', '加入通讯录', '添加到'])
+        if not addbtn:
+            return {'ok': False, 'msg': '没找到“添加到通讯录”按钮（截图 add_4_profile.png）', 'stage': 'profile'}
+        time.sleep(1.2)
+
+        # 5) 申请对话框（可能是新窗口或同窗口切换）：填验证信息
+        dlg2 = win32gui.GetForegroundWindow()
+        if not dlg2:
+            dlg2 = dlg
+        _shot(dlg2, '5_dialog')
+        ld2, td2, rd2, bd2 = win32gui.GetWindowRect(dlg2)
+        rows = L.ocr(L.capture(dlg2))
+        vlabel = None
+        for x, y, w, hh, t2 in rows:
+            f = t2.replace(' ', '')
+            if '验证信息' in f or '发送添加朋友' in f or '申请添加朋友' in f:
+                vlabel = (x, y + hh); break
+        if vlabel:
+            L.click(ld2 + vlabel[0] + 20, td2 + vlabel[1] + 24)
+        else:
+            L.click((ld2 + rd2) / 2, td2 + 110)
+        time.sleep(0.2)
+        L.key(win32con.VK_CONTROL, ord('A')); L.key(win32con.VK_DELETE); time.sleep(0.15)
+        L.set_clip(msg); L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.4)
+        if remark:
+            if _click_in(dlg2, ['备注名', '备注'], right=True):
+                time.sleep(0.2)
+                L.key(win32con.VK_CONTROL, ord('A')); L.key(win32con.VK_DELETE)
+                L.set_clip(remark); L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.3)
+        _shot(dlg2, '6_filled')
+        if dry or stage == 'filled':
+            if old or dlg2:
+                win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)
+            return {'ok': True, 'dry': True, 'stage': 'filled',
+                    'msg': '已填好给「%s」的好友申请（未发送）：%s' % (keyword, msg)}
+
+        # 6) 发送（“确定”/“发送”按钮）
+        sent = _click_in(dlg2, ['确定', '发送', '完成'])
+        time.sleep(1.2)
+        _shot(dlg2, '7_sent')
+        return {'ok': True, 'sent': bool(sent), 'to': keyword,
+                'msg': '已发送给「%s」的好友申请' % keyword + ('' if sent else '（没点到发送按钮，请看 add_7_sent.png）')}
+    finally:
+        try:
+            os.remove(BUSY)
+        except OSError:
+            pass
+        restore_fg(prev)
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__); return
@@ -900,6 +1106,11 @@ def main():
         print(json.dumps(send(b(sys.argv[2]), b(sys.argv[3]), dry='--dry' in sys.argv), ensure_ascii=False))
     elif cmd == 'read':
         print(json.dumps(read_chat(b(sys.argv[2])), ensure_ascii=False))
+    elif cmd == 'addfriend':
+        kw = b(sys.argv[2]); msg = b(sys.argv[3])
+        remark = b(sys.argv[4]) if len(sys.argv) > 4 and not sys.argv[4].startswith('--') else ''
+        stage = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--stage=')), 'send')
+        print(json.dumps(add_friend(kw, msg, remark, dry='--dry' in sys.argv, stage=stage), ensure_ascii=False))
     elif cmd == 'show':
         h = L.find_main()
         print(json.dumps({'ok': bool(h and unhide(h, activate=True))}))
