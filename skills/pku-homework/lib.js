@@ -48,13 +48,21 @@ window.__hw = {
     const setBox = (id, v) => { if (v == null) return; if (window.tinymce && tinymce.get(id)) tinymce.get(id).setContent(v); const t = document.getElementById(id); if (t) t.value = v; };
     setBox('studentSubmission.text', text); setBox('student_commentstext', comment);
     const sleep = ms => new Promise(r => setTimeout(r, ms));
+    for (let w = 0; w < 20 && !(window.widget && widget.FilePicker); w++) await sleep(250);
+    await sleep(1000);
     for (const x of files) {
       const bin = atob(x.b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
       const mk = () => { const dt = new DataTransfer(); dt.items.add(new File([u], x.name)); return dt.files; };
       const before = new Set([...f.querySelectorAll('input[type=file][name^=newFile_LocalFile]')]);
-      const pick = document.getElementById('newFile_chooseLocalFile'); pick.files = mk(); pick.dispatchEvent(new Event('change', { bubbles: true }));
-      await sleep(800);
-      const fresh = [...f.querySelectorAll('input[type=file][name^=newFile_LocalFile]')].filter(e => !before.has(e));
+      // 页面的“浏览本地文件”控件在 load 之后才挂上事件，太早触发会没有反应：轮询等新的上传项出现，必要时重发一次
+      let fresh = [];
+      for (let k = 0; k < 3 && fresh.length === 0; k++) {
+        const pick = document.getElementById('newFile_chooseLocalFile'); pick.files = mk(); pick.dispatchEvent(new Event('change', { bubbles: true }));
+        for (let w = 0; w < 10 && fresh.length === 0; w++) {
+          await sleep(500);
+          fresh = [...f.querySelectorAll('input[type=file][name^=newFile_LocalFile]')].filter(e => !before.has(e));
+        }
+      }
       if (fresh.length !== 1) return JSON.stringify({ error: '附加文件后页面没有出现新的上传项: ' + x.name });
       fresh[0].files = mk(); // 页面会清空被挪走的 input，这里把文件放回去
     }
