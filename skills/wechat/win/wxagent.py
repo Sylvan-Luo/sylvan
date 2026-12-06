@@ -101,6 +101,31 @@ def widen(h, s):
     log('widen', l, t, r, b, '->', nl, want)
 
 
+def fit_on_show(h):
+    """把要显示给用户的窗口压到舒服的大小：不超过 config 的 show_w/show_h（逻辑像素，默认 980×700），
+    保留左上角、夹进工作区。**只缩不放**——用户自己拉小的窗口不动，只把（托盘读列表时被拉到满屏高的）大窗口收回来。"""
+    try:
+        conf = load_conf()
+        s = L.dpi_scale(h)
+        l, t, r, b = win32gui.GetWindowRect(h)
+        mon = win32api.GetMonitorInfo(win32api.MonitorFromWindow(h, 2))['Work']
+        maxw = min(int(conf.get('show_w', 980) * s), mon[2] - mon[0])
+        maxh = min(int(conf.get('show_h', 700) * s), mon[3] - mon[1])
+        w = min(r - l, maxw)
+        hgt = min(b - t, maxh)
+        if w >= r - l and hgt >= b - t:
+            return False                      # 已经够小，不动
+        nl = max(mon[0], min(l, mon[2] - w))
+        nt = max(mon[1], min(t, mon[3] - hgt))
+        win32gui.SetWindowPos(h, 0, nl, nt, w, hgt, 0x0004)   # SWP_NOZORDER
+        time.sleep(0.2)
+        log('fit_on_show', r - l, b - t, '->', w, hgt)
+        return True
+    except Exception:
+        log('fit_on_show error', traceback.format_exc())
+        return False
+
+
 def _tray_rect():
     """微信托盘图标的位置（Shell_NotifyIconGetRect，uID=0）。图标被收进“^”时返回的是“^”的位置。"""
     import ctypes
@@ -199,6 +224,8 @@ def reopen_from_tray(h, to_back=True):
                 win32gui.SetWindowPos(h, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)   # HWND_BOTTOM
         except Exception:
             log('hide error', traceback.format_exc())
+    elif ok:
+        fit_on_show(h)          # 留在屏幕上给用户/操作用时，压到舒服大小
     log('reopen from tray', ok)
     return ok
 
@@ -242,6 +269,8 @@ def hide_offscreen(h, keep_tab=False):
     if win32gui.GetForegroundWindow() == h:
         log('hide skipped: 微信在前台（用户在用）')
         return
+    if fit_on_show(h):                 # 收进托盘前先把尺寸压到正常（不在前台，用户看不到），记录的“原大小”就不会是满屏
+        l, t, r, b = win32gui.GetWindowRect(h)
     with open(HIDDEN, 'w') as f:
         json.dump({'rect': [l, t, r, b], 'ts': time.time(), 'keep_tab': keep_tab}, f)
     win32gui.SetWindowPos(h, 1, vx - (r - l) - 2000, t, 0, 0, 0x0001 | 0x0010)   # HWND_BOTTOM, NOSIZE, NOACTIVATE
@@ -264,6 +293,7 @@ def unhide(h, activate=False):
     win32gui.SetWindowPos(h, 0, l, t, r - l, b - t, 0x0004 | (0 if activate else 0x0010))   # 原位置、原大小
     _taskbar(h, True)
     if activate:
+        fit_on_show(h)          # 显示给用户时压到舒服大小，别占满屏
         L.activate(h)
     log('unhide', l, t, r, b)
     return True

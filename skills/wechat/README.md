@@ -65,6 +65,14 @@ wx ignore add 名字         不提醒（add 换成 del 即删除）
 - 实现细节踩坑：「添加朋友」是独立顶层窗口但会一直开着（不是每次新窗口），所以按标题找、开始时先把残留的
   关掉；「+」菜单是 ToolSaveBits 弹窗，OCR 太慢会导致菜单消失，所以按几何位置点中间项（添加朋友）。
 
+## 窗口大小
+
+托盘模式下为了多读几行会话列表，后台会把（屏幕外的）窗口拉到工作区满高（`ensure_tall`）。这个大尺寸
+**不该带到显示给用户的窗口**，所以 `fit_on_show(h)` 在每次把窗口显示给用户时（`unhide` 激活、`reopen_from_tray`
+留屏、`wx show`，以及收进托盘前记录尺寸时）把它压到舒服大小：不超过 `config.json` 的 `show_w`×`show_h`
+（逻辑像素，默认 980×700），保留左上角、夹进工作区，**只缩不放**（用户自己拉小的不动）。想改大小就在笔记本
+`%LOCALAPPDATA%\ClaudeWx\config.json` 里设 `show_w`/`show_h`。
+
 ## 依赖和前提
 
 - 笔记本（mac1，<LAPTOP>）：Python 3.10 + 用户级 pip 包 `rapidocr_onnxruntime pywin32 pillow numpy`
