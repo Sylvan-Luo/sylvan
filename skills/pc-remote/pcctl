@@ -7,9 +7,36 @@
 #   pcctl scroll N                  滚轮（正数向上，负数向下，单位格）
 #   pcctl type '文字'               经剪贴板粘贴（支持中文）
 #   pcctl key '^l'                  SendKeys 语法：^=Ctrl %=Alt +=Shift {ENTER} {TAB} {ESC}
+#   pcctl lock [秒=300] / pcctl unlock   连续多步操作（截图→点击→输入）前先占住鼠标键盘，做完释放
+# 多会话排队（2026-12-06）：鼠标键盘只有一套，同一时间只让一个会话用。每条命令自动排队；
+#   连贯的多步操作要先 pcctl lock，否则中间可能被别的会话插进来。锁超时自动失效，不会永久卡住。
 set -e
 HOST=${PCCTL_HOST:-mac}
 OUT=${PCCTL_DIR:-$HOME/.cache/pcctl}; mkdir -p "$OUT"
+SESS=${PCWEB_SESSION:-${CLAUDE_CODE_SESSION_ID:0:8}}; SESS=${SESS:-pid$$}
+LK=$HOME/.cache/pcctl-screen.lock     # 内容："<会话> <到期时间戳>"；所有会话共用这一个文件
+lock_get(){   # lock_get 秒数：拿到鼠标键盘的使用权（别人占着就排队）
+  local ttl=$1 said=0 o exp now
+  while :; do
+    if [ -d "$LK.d" ] && [ $(( $(date +%s) - $(stat -f %m "$LK.d") )) -gt 10 ]; then rmdir "$LK.d" 2>/dev/null; fi
+    if mkdir "$LK.d" 2>/dev/null; then
+      now=$(date +%s); o=""; exp=0; [ -f "$LK" ] && read -r o exp < "$LK"
+      if [ -z "$o" ] || [ "$o" = "$SESS" ] || [ "$now" -ge "${exp:-0}" ]; then
+        if ! { [ "$o" = "$SESS" ] && [ "${exp:-0}" -gt $((now + ttl)) ]; }; then echo "$SESS $((now + ttl))" > "$LK"; fi
+        rmdir "$LK.d"; return 0
+      fi
+      rmdir "$LK.d"
+    fi
+    [ $said = 0 ] && { echo "鼠标键盘正被会话 ${o:-?} 使用，排队等待（最多 $(( ${exp:-0} - ${now:-0} )) 秒）…" >&2; said=1; }
+    sleep 1
+  done
+}
+lock_rel(){ local o exp
+  mkdir "$LK.d" 2>/dev/null || return 0
+  [ -f "$LK" ] && read -r o exp < "$LK" && [ "$o" = "$SESS" ] && rm -f "$LK"
+  rmdir "$LK.d"
+}
+held_by_me(){ local o exp; [ -f "$LK" ] && read -r o exp < "$LK" && [ "$o" = "$SESS" ] && [ "$(date +%s)" -lt "${exp:-0}" ]; }
 PRE=$(cat <<'PS'
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 Add-Type 'using System;using System.Runtime.InteropServices;public class W{[DllImport("user32.dll")]public static extern bool SetProcessDPIAware();[DllImport("user32.dll")]public static extern bool SetCursorPos(int x,int y);[DllImport("user32.dll")]public static extern void mouse_event(uint f,int x,int y,int d,UIntPtr e);}'
@@ -20,6 +47,12 @@ PS
 run(){ tsx sh $HOST "$PRE
 $1" }
 cmd=$1; shift || true
+case $cmd in
+  lock)   lock_get "${1:-300}"; echo "已占用鼠标键盘 ${1:-300} 秒（会话 $SESS），做完记得 pcctl unlock"; exit 0 ;;
+  unlock) lock_rel; echo "已释放鼠标键盘"; exit 0 ;;
+esac
+# 单条命令：自己没占着就临时排队占用，做完马上释放
+if held_by_me; then AUTO=0; else AUTO=1; lock_get 120; trap 'lock_rel' EXIT; fi
 case $cmd in
   shot)
     W=${1:-1280}

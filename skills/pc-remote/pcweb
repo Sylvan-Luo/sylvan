@@ -13,17 +13,28 @@
 #   pcweb upload '选择器' 'C:\\路径\\文件' [...]  把用户电脑上的文件放进 <input type=file>（CDP DOM.setFileInputFiles）
 #   pcweb inserttext '文字' / pcweb key Enter  用 CDP 往焦点元素打字 / 按键
 #   pcweb shot               当前页截图（不需要窗口在前台），打印本地 png 路径
-# 当前标签 = 最近一次 open/new 的标签，或第一个普通网页标签；PCWEB_TAB=序号 或 PCWEB_ID=标签ID前缀（tabs 里花括号内）可指定
-# 多个会话同时用浏览器时请用 PCWEB_ID，序号会随别人开关标签变化
+#   pcweb adopt ID前缀|序号   把一个已有标签（比如已登录的教学网页面）接管为本会话的当前标签；别的会话正占着的不让接管
+#   pcweb mine               只列出本会话自己的标签
+# 多会话隔离（2026-12-06）：每个会话有自己的窗口和“当前标签”，互不干扰。
+#   会话 = $PCWEB_SESSION，没设就用 Claude 会话 id 的前 8 位；第一次用到浏览器时自动新开一个属于本会话的窗口。
+#   不指定标签时只会用本会话自己的标签，绝不会拿别人的；new 也是新开本会话的窗口。
+#   PCWEB_ID=标签ID前缀 / PCWEB_TAB=序号 仍可显式指定（指定别人的标签时自己负责）。
 set -e
 HOST=${PCCTL_HOST:-mac}; OUT=${PCCTL_DIR:-$HOME/.cache/pcctl}; mkdir -p "$OUT"
+SESS=${PCWEB_SESSION:-${CLAUDE_CODE_SESSION_ID:0:8}}; SESS=${SESS:-shared}; SESS=${SESS//[^A-Za-z0-9_-]/}
 CDP=$(cat <<'PS'
 $ErrorActionPreference='Stop'
 function Tabs{ $a=((Invoke-WebRequest -UseBasicParsing http://127.0.0.1:9222/json/list).Content | ConvertFrom-Json); @($a) | Where-Object {$_.type -eq 'page'} }
-function Pick{ $t=@(Tabs); if($env:PCWEB_ID){$m=$t|?{$_.id -like ($env:PCWEB_ID+"*")}|select -First 1; if($m){return $m}; throw "没有 ID 为 $($env:PCWEB_ID) 的标签"}; if($env:PCWEB_TAB){return $t[[int]$env:PCWEB_TAB]}; $f="$env:LOCALAPPDATA\ClaudeChrome\cur.txt"; if(Test-Path $f){$id=Get-Content $f; $m=$t|?{$_.id -eq $id}; if($m){return $m}}; return $t[0] }
-function Cdp($tab,$method,$params){
+# —— 每个会话自己的标签：sess\<会话>.cur = 当前标签 id，sess\<会话>.own = 本会话开过/接管的标签 id ——
+$SD="$env:LOCALAPPDATA\ClaudeChrome\sess"; New-Item -ItemType Directory -Force $SD | Out-Null
+function KK{ if($env:PCWEB_SESSION){$env:PCWEB_SESSION}else{'shared'} }
+function Own{ $f="$SD\$(KK).own"; if(Test-Path $f){ @(Get-Content $f | ?{$_}) } else { @() } }
+function SetCur($id){ Set-Content "$SD\$(KK).cur" $id; $o=@(Own); if($o -notcontains $id){ Add-Content "$SD\$(KK).own" $id } }
+function Owner($id){ foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ if(@(Get-Content $f.FullName) -contains $id){ return $f.BaseName } }; return $null }
+function Prune{ $live=@(Tabs|%{$_.id}); foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ $keep=@(Get-Content $f.FullName | ?{ $_ -and ($live -contains $_) }); if($keep.Count){ Set-Content $f.FullName $keep } else { Remove-Item $f.FullName; Remove-Item ($f.FullName -replace '\.own$','.cur') -ErrorAction SilentlyContinue } } }
+function CdpUrl($wsurl,$method,$params){
   $ws=New-Object System.Net.WebSockets.ClientWebSocket; $ws.Options.KeepAliveInterval=[TimeSpan]::Zero
-  $ws.ConnectAsync([Uri]$tab.webSocketDebuggerUrl,[Threading.CancellationToken]::None).Wait()
+  $ws.ConnectAsync([Uri]$wsurl,[Threading.CancellationToken]::None).Wait()
   $msg=@{id=1;method=$method;params=$params}|ConvertTo-Json -Depth 10 -Compress
   $b=[Text.Encoding]::UTF8.GetBytes($msg)
   $ws.SendAsync((New-Object 'ArraySegment[byte]' -ArgumentList (,$b)),[Net.WebSockets.WebSocketMessageType]::Text,$true,[Threading.CancellationToken]::None).Wait()
@@ -32,10 +43,24 @@ function Cdp($tab,$method,$params){
     if($r.Result.EndOfMessage){ $s=[Text.Encoding]::UTF8.GetString($ms.ToArray()); if($s -match '"id":1[,}]'){break}; $ms.SetLength(0)} }
   $ws.Dispose(); return ($s|ConvertFrom-Json)
 }
+function Cdp($tab,$method,$params){ CdpUrl $tab.webSocketDebuggerUrl $method $params }
+# 新开一个属于本会话的窗口（不是在别人的窗口里加标签）
+function NewWin($u){ $bw=((Invoke-WebRequest -UseBasicParsing http://127.0.0.1:9222/json/version).Content|ConvertFrom-Json).webSocketDebuggerUrl
+  $r=CdpUrl $bw 'Target.createTarget' @{url=$u;newWindow=$true}; $id=$r.result.targetId; if(-not $id){ throw ('开新窗口失败: '+($r|ConvertTo-Json -Compress)) }
+  for($i=0;$i -lt 20;$i++){ $m=Tabs|?{$_.id -eq $id}; if($m){ SetCur $id; return $m }; Start-Sleep -m 150 }; throw '新窗口没出现' }
+function Pick([switch]$NoCreate){ $t=@(Tabs)
+  if($env:PCWEB_ID){$m=$t|?{$_.id -like ($env:PCWEB_ID+"*")}|select -First 1; if($m){return $m}; throw "没有 ID 为 $($env:PCWEB_ID) 的标签"}
+  if($env:PCWEB_TAB){return $t[[int]$env:PCWEB_TAB]}
+  $f="$SD\$(KK).cur"; if(Test-Path $f){$id=Get-Content $f; $m=$t|?{$_.id -eq $id}; if($m){return $m}}
+  foreach($id in @(Own)){ $m=$t|?{$_.id -eq $id}|select -First 1; if($m){ SetCur $m.id; return $m } }
+  if($NoCreate){ throw '本会话还没有打开过网页（先 pcweb open URL）' }
+  [Console]::Error.WriteLine('提示：本会话还没有自己的标签，已新开一个属于本会话的窗口。要用已经登录好的现有页面，先 pcweb tabs 找到它，再 pcweb adopt <ID前缀>。')
+  return (NewWin 'about:blank') }
 function Ev($js){ $r=Cdp (Pick) 'Runtime.evaluate' @{expression=$js;returnByValue=$true;awaitPromise=$true}; if($r.result.exceptionDetails){'JS错误: '+$r.result.exceptionDetails.exception.description}else{$v=$r.result.result.value; if($v -is [string]){$v}else{$v|ConvertTo-Json -Depth 6}} }
 PS
 )
 run(){ tsx sh $HOST "$CDP
+\$env:PCWEB_SESSION='$SESS'
 ${PCWEB_TAB:+\$env:PCWEB_TAB='$PCWEB_TAB'}
 ${PCWEB_ID:+\$env:PCWEB_ID='$PCWEB_ID'}
 $1" }
@@ -47,10 +72,15 @@ case $cmd in
     U=${1:-about:blank}
     run "\$p=\"\$env:LOCALAPPDATA\ClaudeChrome\"; \$exe=@(\"\$env:ProgramFiles\Google\Chrome\Application\chrome.exe\",\"\${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe\",\"\$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe\")|?{Test-Path \$_}|select -First 1
 try{Tabs|Out-Null;'专用 Chrome 已在运行'}catch{Start-Process \$exe -ArgumentList '--remote-debugging-port=9222','--remote-debugging-address=127.0.0.1',\"\`\"--user-data-dir=\$p\\Profile\`\"\",'--no-first-run','--no-default-browser-check','--disable-features=CalculateNativeWinOcclusion','--disable-backgrounding-occluded-windows',\$($(dec "$U")); \$ok=\$false; 1..15|%{ if(-not \$ok){ Start-Sleep 1; try{Tabs|Out-Null; \$ok=\$true}catch{} } }; if(-not \$ok){throw '启动后 9222 端口没有响应'}; '已启动专用 Chrome'}" ;;
-  close) run '$t=Pick; Invoke-WebRequest -UseBasicParsing ("http://127.0.0.1:9222/json/close/"+$t.id)|Out-Null; "closed "+$t.title' ;;
-  tabs) run '$i=0; Tabs | % { "[$i] {$($_.id.Substring(0,8))} $($_.title)  $($_.url)"; $i++ }' ;;
-  open) run "\$u=$(dec "$1"); \$t=Pick; Cdp \$t 'Page.navigate' @{url=\$u}|Out-Null; Set-Content \"\$env:LOCALAPPDATA\ClaudeChrome\cur.txt\" \$t.id; Start-Sleep 2; Ev 'document.title+\"  \"+location.href'" ;;
-  new)  run "\$u=$(dec "$1"); \$t=(Invoke-WebRequest -UseBasicParsing -Method Put (\"http://127.0.0.1:9222/json/new?\"+\$u)).Content|ConvertFrom-Json; Set-Content \"\$env:LOCALAPPDATA\ClaudeChrome\cur.txt\" \$t.id; Start-Sleep 2; Ev 'document.title+\"  \"+location.href'" ;;
+  close) run '$t=Pick -NoCreate; $o=Owner $t.id; if($o -and $o -ne (KK) -and -not $env:PCWEB_ID -and -not $env:PCWEB_TAB){ throw "这个标签属于别的会话（$o），不关" }
+Invoke-WebRequest -UseBasicParsing ("http://127.0.0.1:9222/json/close/"+$t.id)|Out-Null; Start-Sleep -m 300; Prune; "closed "+$t.title' ;;
+  tabs) run 'Prune; $me=KK; $i=0; Tabs | % { $o=Owner $_.id; $tag= if($o -eq $me){"★本会话"} elseif($o){"会话 $o"} else {"无主"}; "[$i] {$($_.id.Substring(0,8))} [$tag] $($_.title)  $($_.url)"; $i++ }' ;;
+  mine) run 'Prune; $me=KK; $cur=if(Test-Path "$SD\$me.cur"){Get-Content "$SD\$me.cur"}; $o=@(Own); $n=0; Tabs | ?{ $o -contains $_.id } | % { $n++; $c= if($_.id -eq $cur){"（当前）"}else{""}; "{$($_.id.Substring(0,8))}$c $($_.title)  $($_.url)" }; if(-not $n){"本会话还没有标签"}' ;;
+  adopt) run "\$q=$(dec "$1"); Prune; \$t=@(Tabs); \$m= if(\$q -match '^\d+\$'){ \$t[[int]\$q] } else { \$t|?{\$_.id -like (\$q+'*')}|select -First 1 }
+if(-not \$m){ throw ('没有这个标签: '+\$q) }; \$o=Owner \$m.id; if(\$o -and \$o -ne (KK)){ throw ('这个标签正被会话 '+\$o+' 使用，不能接管；可以 pcweb new 同样的网址自己开一个') }
+SetCur \$m.id; 'adopted '+\$m.title+'  '+\$m.url" ;;
+  open) run "\$u=$(dec "$1"); \$t=Pick; Cdp \$t 'Page.navigate' @{url=\$u}|Out-Null; SetCur \$t.id; Start-Sleep 2; Ev 'document.title+\"  \"+location.href'" ;;
+  new)  run "\$u=$(dec "$1"); \$t=NewWin \$u; Start-Sleep 2; Ev 'document.title+\"  \"+location.href'" ;;
   eval) run "Ev ($(dec "$1"))" ;;
   upload)  # pcweb upload 'input[type=file]选择器' 'C:\文件1' ['C:\文件2' …]：同一连接内 Runtime.evaluate 拿 objectId → DOM.setFileInputFiles
     SEL=$1; shift; FL=""; for f in "$@"; do FL="$FL,$(dec "$f")"; done

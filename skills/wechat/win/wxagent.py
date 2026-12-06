@@ -696,6 +696,8 @@ def chat_header(h):
 
 def same_name(a, b):
     def k(x):
+        # OCR 常把半角括号/横杠认成全角或“一”，两边统一后再比
+        x = x.translate(str.maketrans({'（': '(', '）': ')', '—': '-', '－': '-', '一': '-'}))
         return re.sub(r'[\s…\.·]', '', x)
     return k(a) == k(b)
 
@@ -797,12 +799,15 @@ def open_chat(name):
         res = L.ocr(pimg)
         res.sort(key=lambda q: q[1])
         # 第一行是搜索框本身，核对一下确实输进去了
-        if not res or not same_name(res[0][4], name):
+        # 新版微信的搜索弹窗有时不含输入框本身（第一行直接是“联系人”分区），这时跳过这项核对，
+        # 后面仍要求“联系人”分区里有名字完全一致的一项
+        box_missing = bool(res) and res[0][4].replace(' ', '') in SECTION_WORDS
+        if not res or (not box_missing and not same_name(res[0][4], name)):
             L.key(win32con.VK_ESCAPE)
             pimg.save(os.path.join(HERE, 'last_search.png'))
             return False, '搜索框里的字和要找的名字对不上（截图 last_search.png）', h, prev
         sec = None; target = None
-        for x, y, w, hh, txt in res[1:]:
+        for x, y, w, hh, txt in (res if box_missing else res[1:]):
             tt = txt.replace(' ', '')
             if tt in SECTION_WORDS or tt.startswith('搜索网络'):
                 sec = tt; continue
@@ -811,7 +816,7 @@ def open_chat(name):
         if not target:
             L.key(win32con.VK_ESCAPE)
             pimg.save(os.path.join(HERE, 'last_search.png'))
-            return False, '搜索结果的“联系人”里没有名字完全一致的「%s」（截图 last_search.png）' % name, h, prev
+            return False, '搜索结果的“联系人”里没有名字完全一致的「%s」（截图 last_search.png；识别到：%s）' % (name, ' | '.join(q[4] for q in res)), h, prev
         L.click(pl + target[0], pt + target[1])
         time.sleep(1.0)
     title, img, lay = chat_header(h)

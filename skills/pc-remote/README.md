@@ -47,3 +47,8 @@ pcwait [分钟=180]           # 等笔记本能连上（合盖睡着、断线时
 - 会话里经笔记本的操作失败时，后台跑 `pcwait`，连上后自动接着做。
 - 会话台连接改为笔记本计划任务「ClaudeHub会话台连接」（tunnel.ps1，登录自启、断线自动重连，源文件在 ~/claude-ui/launcher/），
   不再依赖一个开着的命令窗口。
+
+## 多会话隔离（2026-12-06）
+- pcweb：每个会话一个专属窗口和自己的“当前标签”（笔记本上 %LOCALAPPDATA%\ClaudeChrome\sess\<会话>.cur/.own 记录归属），
+  `tabs` 标归属，`adopt` 接管无主标签，`mine` 列自己的；不指定标签时不再默认拿第一个标签（那会抢别人的页面）。
+- pcctl：mini 上的锁文件 ~/.cache/pcctl-screen.lock（"会话 到期时间"），每条命令自动排队，多步操作用 `lock`/`unlock`。
