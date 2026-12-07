@@ -15,6 +15,10 @@
   boss share "经验/工具/踩坑"  贴到本组交流板（不叫醒任何人，大家开工前翻一翻）
   boss board [N]             看本组交流板最近 N 条（默认 30）和同组名单
 
+后勤支持（任何员工都能用）：
+  boss help "要后勤帮什么"     登录掉了、要装工具/开权限、环境出问题、不知道怎么跟客户说话……找后勤组。
+                             后勤组长会派人处理，结果用 boss peer 回给你。
+
 组长专用（详见 company 技能里的 LEADER.md 组长手册）：
   boss team                                      本组名单、今天的分数、待你处理的请示、最近两天的上报
   boss reply <编号> "答复"                        直接答复组员的请示（你能定的）
@@ -53,6 +57,8 @@ def peer(sid, cmd, a):
         r = api('POST', '/api/company/peer', {'sid': sid, 'op': 'send', 'to': a[0], 'text': ' '.join(a[1:])})
     elif cmd == 'share':
         r = api('POST', '/api/company/peer', {'sid': sid, 'op': 'share', 'text': ' '.join(a)})
+    elif cmd == 'help':
+        r = api('POST', '/api/company/peer', {'sid': sid, 'op': 'help', 'text': ' '.join(a)})
     else:
         r = api('POST', '/api/company/peer', {'sid': sid, 'op': 'board', 'n': int(a[0]) if a and a[0].isdigit() else 30})
     if r.get('error'):
@@ -61,6 +67,8 @@ def peer(sid, cmd, a):
         print('已发给「%s」%s' % (r['to'], '' if r.get('delivered') else '（但没推进去：对方可能开在命令窗口里）'))
     elif cmd == 'share':
         print('已贴到组内交流板')
+    elif cmd == 'help':
+        print('后勤工单已提交（%s）。后勤处理好会用 boss peer 回你；先做不依赖它的部分，别干等。' % r['id'])
     else:
         print('【%s 交流板】同组：%s' % (r['group'], '；'.join('%s %s%s' % (m['sid'][:8], m['title'][:20], '（组长）' if m['leader'] else '') for m in r['members'])))
         for x in r['items']:
@@ -134,7 +142,7 @@ def main():
     if not sid:
         sys.exit('要在会话台的会话里运行（没有 CLAUDE_CODE_SESSION_ID）')
     cmd = a[0]
-    if cmd in ('peer', 'share', 'board'):
+    if cmd in ('peer', 'share', 'board', 'help'):
         return peer(sid, cmd, a[1:])
     if cmd in LEADER_CMDS:
         return leader(sid, cmd, a[1:])

@@ -20,3 +20,10 @@
   出绩效表、小组排行、周/月优秀员工。总控台：员工页按组显示（组长在上），汇报页有「汇报 / 绩效表 / 小组排行」，可直接用 `/tasks#perf`、`/tasks#rank`。
 - 时间表（watchd，北京时间）：22:30 员工日报 → 23:00 叫醒组长打分、交组日报（`_group_<组id>.md`）→ 23:50 `company-report summary` 重写公司日报；
   周一 00:30 后出上周周报，每月 1 号出上月月报（都含组日报和绩效）。
+
+## 组内交流 / 后勤组（2026-12-07）
+- `boss peer / share / board`：同组同事互发消息（每人每天 12 条、每对 4 条）和组内交流板（run/company/groups/<组id>-board.json）。
+- 后勤组：folders.json 里 `support: true` 的小组（`/api/company/setleader {id, leader, support:true}`）。任何员工 `boss help "…"` → 工单
+  （run/company/groups/help.json）推给后勤组长；后勤组可以给全公司任何会话 `boss peer`，任何人都能回后勤组的人。
+- 全员自动允许：~/claude-ui/bin/auto-allow，run/auto-allow.json `"all": true`；涉及钱和大破坏的（HOLD 正则）留给老板，全员模式只“允许一次”。
+- 客户沟通手册：~/.claude/skills/client-comm/SKILL.md（后勤组维护）。
