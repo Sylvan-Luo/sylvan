@@ -1,0 +1,225 @@
+#!/usr/bin/python3
+"""company-report — 生成员工日报 / 周报 / 月报和公司汇总，放进总控台「汇报」页签。
+
+  company-report daily  [YYYY-MM-DD]   某天（北京时间）的日报，默认今天
+  company-report weekly [YYYY-MM-DD]   那一天所在周（周一到周日）的周报，默认本周
+  company-report monthly [YYYY-MM]     某月的月报，默认本月
+
+日报按每位员工（会话台会话）当天的真实工作记录代写：老板交代的事、员工的回复、做过的操作、报给总控台的
+请示/知会/完成汇报。只依据记录，不编造；当天没干活的员工不写。周报、月报由日报汇总。
+代写用便宜的模型（员工 haiku，公司汇总 sonnet），不叫醒员工会话本身，不占它们的上下文。
+产物：~/claude-ui/run/company/reports/<daily|weekly|monthly>/<键>/<会话id>.md，公司汇总是 _company.md。
+由会话台哨兵（watchd）每天北京时间 22:30、周日 23:00、月底 23:30 自动运行，也可以手动跑。
+"""
+import json, os, sys, glob, re, subprocess, datetime, calendar
+from concurrent.futures import ThreadPoolExecutor
+
+HOME = os.path.expanduser('~')
+CO = os.path.join(HOME, 'claude-ui', 'run', 'company')
+REP = os.path.join(CO, 'reports')
+PROJ = os.path.join(HOME, '.claude', 'projects')
+BJ = datetime.timezone(datetime.timedelta(hours=8))
+CLAUDE = os.path.join(HOME, '.local', 'bin', 'claude')
+ENV = {k: v for k, v in os.environ.items() if not k.startswith('CLAUDE')}
+ENV['CLAUDE_UI_REPORT'] = '1'
+
+
+def ask_model(model, prompt, stdin_text, timeout=420):
+    r = subprocess.run([CLAUDE, '-p', '--model', model, '--no-session-persistence', prompt], input=stdin_text,
+                       capture_output=True, text=True, timeout=timeout, env=ENV, cwd=CO)
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out:
+        raise RuntimeError('model call failed: %s' % (r.stderr[-300:] or out[-300:]))
+    if out.startswith('# '):                       # 模型自己又写了一遍一级标题：去掉，用我们统一的标题
+        out = out.split('\n', 1)[1].strip() if '\n' in out else ''
+    return out
+
+
+def title_of(path):
+    t = ''
+    for l in open(path, errors='replace'):
+        if l.startswith('{"type":"custom-title"'):
+            t = json.loads(l).get('customTitle') or t
+        elif l.startswith('{"type":"ai-title"') and not t:
+            t = json.loads(l).get('aiTitle') or ''
+    return t or os.path.basename(path)[:8]
+
+
+def boss_items(t0, t1):
+    try:
+        items = json.load(open(os.path.join(CO, 'inbox.json')))['items']
+    except Exception:
+        return {}
+    out = {}
+    for x in items:
+        if t0 <= x['created'] < t1:
+            out.setdefault(x['sid'], []).append(x)
+    return out
+
+
+def day_log(path, t0, t1):
+    """一位员工在 [t0, t1) 里的工作记录（按时间）。"""
+    lines, n_ai = [], 0
+    for l in open(path, errors='replace'):
+        if not l.startswith('{"parentUuid"'):
+            continue
+        try:
+            d = json.loads(l)
+        except Exception:
+            continue
+        if d.get('isSidechain') or d.get('type') not in ('user', 'assistant'):
+            continue
+        ts = d.get('timestamp')
+        if not ts:
+            continue
+        try:
+            e = datetime.datetime.fromisoformat(ts.replace('Z', '+00:00')).timestamp()
+        except ValueError:
+            continue
+        if not (t0 <= e < t1):
+            continue
+        hm = datetime.datetime.fromtimestamp(e, BJ).strftime('%H:%M')
+        c = (d.get('message') or {}).get('content')
+        if d['type'] == 'user':
+            if d.get('isMeta'):
+                continue
+            txt = c if isinstance(c, str) else ' '.join(b.get('text', '') for b in (c or []) if isinstance(b, dict) and b.get('type') == 'text')
+            txt = re.sub(r'<system-reminder>.*?</system-reminder>', '', txt or '', flags=re.S).strip()
+            if txt and not txt.startswith('<'):
+                who = '系统/哨兵' if txt.startswith('（') else '老板'
+                lines.append('[%s] %s：%s' % (hm, who, txt[:1500]))
+        else:
+            for b in c or []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get('type') == 'text' and b.get('text', '').strip():
+                    n_ai += 1
+                    lines.append('[%s] 我：%s' % (hm, b['text'][:2500]))
+                elif b.get('type') == 'tool_use':
+                    i = b.get('input') or {}
+                    desc = i.get('description') or i.get('file_path') or i.get('pattern') or i.get('url') or ''
+                    lines.append('[%s] （操作 %s）%s' % (hm, b.get('name'), str(desc)[:150]))
+    return lines, n_ai
+
+
+def clip(text, n=60000):
+    return text if len(text) <= n else text[:12000] + '\n…（中间省略）…\n' + text[-(n - 12000):]
+
+
+EMP_DAILY = ('下面是你（员工「{who}」）{date}（北京时间）一天的工作记录，以及你报给总控台的请示/知会/完成汇报。'
+             '请以这位员工的口吻写给老板的**日报**，中文 Markdown，严格按下面的结构，只依据记录，**不编造**，没有的项写“无”：\n'
+             '## 今日完成\n## 进行中 / 下一步\n## 需要老板决定的事（还没答复的）\n## 问题与风险\n## 明日计划\n'
+             '要求：具体（写清对象、数字、产物位置），每条一行，总长不超过 400 字；不要写开场白和结尾客套。')
+CO_DAILY = ('下面是公司各位员工 {date}（北京时间）的日报，以及目前还没答复的请示。请写给老板的**公司日报**，中文 Markdown：\n'
+            '## 一句话总览（今天有几位员工在干活、完成了几件事、有几件事等老板拍板）\n'
+            '## 需要老板拍板（逐条：员工 — 事情 — 建议；按紧急程度排序）\n## 重点进展\n## 风险与问题\n## 明日重点\n'
+            '只依据材料，不编造；简洁，老板 2 分钟能看完。')
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text.strip() + '\n')
+
+
+def open_asks_text():
+    try:
+        items = json.load(open(os.path.join(CO, 'inbox.json')))['items']
+    except Exception:
+        return '无'
+    a = [x for x in items if x['kind'] == 'ask' and x['status'] == 'open']
+    return '\n'.join('- %s：%s' % (x['who'], x['text'][:300]) for x in a) or '无'
+
+
+def daily(date):
+    t0 = datetime.datetime.combine(date, datetime.time(0), BJ).timestamp(); t1 = t0 + 86400
+    key = date.isoformat(); out = os.path.join(REP, 'daily', key)
+    bi = boss_items(t0, t1)
+    jobs = []
+    for path in glob.glob(os.path.join(PROJ, '*', '*.jsonl')):
+        if os.path.getmtime(path) < t0:
+            continue
+        sid = os.path.basename(path)[:-6]
+        lines, n_ai = day_log(path, t0, t1)
+        extra = bi.get(sid, [])
+        if n_ai < 1 and not extra:
+            continue
+        who = title_of(path)
+        rec = '\n'.join(lines)
+        if extra:
+            rec += '\n\n【报给总控台的】\n' + '\n'.join('- %s：%s' % ({'ask': '请示', 'fyi': '知会', 'done': '完成'}[x['kind']], x['text'][:600]) for x in extra)
+        jobs.append((sid, who, clip(rec)))
+
+    def one(j):
+        sid, who, rec = j
+        try:
+            txt = ask_model('haiku', EMP_DAILY.format(who=who, date=key), rec)
+            write(os.path.join(out, sid + '.md'), '# 日报 · %s · %s\n\n%s' % (who, key, txt))
+            return '# %s\n%s' % (who, txt)
+        except Exception as e:
+            print('  员工日报失败', who, e, file=sys.stderr)
+            return None
+    with ThreadPoolExecutor(3) as ex:
+        parts = [p for p in ex.map(one, jobs) if p]
+    if parts:
+        txt = ask_model('sonnet', CO_DAILY.format(date=key), '\n\n'.join(parts) + '\n\n【还没答复的请示】\n' + open_asks_text())
+        write(os.path.join(out, '_company.md'), '# 公司日报 · %s\n\n%s' % (key, txt))
+    print('日报 %s：%d 位员工' % (key, len(parts)))
+
+
+def roll(kind, key, days, label):
+    """周报 / 月报：把这段时间里每位员工的日报汇总。"""
+    out = os.path.join(REP, kind, key)
+    per = {}
+    for d in days:
+        for f in glob.glob(os.path.join(REP, 'daily', d.isoformat(), '*.md')):
+            per.setdefault(os.path.basename(f)[:-3], []).append(open(f, encoding='utf-8').read())
+    company = per.pop('_company', [])
+    prompt_emp = ('下面是员工这一%s的每日日报。请以这位员工的口吻写给老板的**%s**，中文 Markdown：\n'
+                  '## 本%s完成\n## 关键成果与数据\n## 还在进行 / 下%s计划\n## 需要老板决定的事\n## 问题与风险\n'
+                  '只依据日报，不编造；合并重复，突出结果，不超过 600 字。') % (label, label + '报', label, label)
+
+    def one(item):
+        sid, texts = item
+        who = re.sub(r'^# 日报 · (.*?) · .*', r'\1', texts[-1].splitlines()[0]) if texts else sid
+        try:
+            txt = ask_model('haiku', prompt_emp, '\n\n---\n\n'.join(texts))
+            write(os.path.join(out, sid + '.md'), '# %s报 · %s · %s\n\n%s' % (label, who, key, txt))
+            return '# %s\n%s' % (who, txt)
+        except Exception as e:
+            print('  员工%s报失败' % label, who, e, file=sys.stderr)
+            return None
+    with ThreadPoolExecutor(3) as ex:
+        parts = [p for p in ex.map(one, per.items()) if p]
+    if parts:
+        txt = ask_model('sonnet', ('下面是公司各位员工这一%s的%s报，和每天的公司日报。请写给老板的**公司%s报**，中文 Markdown：\n'
+                                   '## 一句话总览\n## 需要老板拍板\n## 各项目进展（按项目/部门）\n## 风险与问题\n## 下%s重点\n'
+                                   '只依据材料，不编造；老板 3 分钟能看完。') % (label, label, label, label),
+                        '\n\n'.join(parts) + '\n\n【每日公司日报】\n' + '\n\n'.join(company[-31:]) + '\n\n【还没答复的请示】\n' + open_asks_text())
+        write(os.path.join(out, '_company.md'), '# 公司%s报 · %s\n\n%s' % (label, key, txt))
+    print('%s报 %s：%d 位员工' % (label, key, len(parts)))
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ('-h', '--help'):
+        print(__doc__); return
+    today = datetime.datetime.now(BJ).date()
+    if a[0] == 'daily':
+        daily(datetime.date.fromisoformat(a[1]) if len(a) > 1 else today)
+    elif a[0] == 'weekly':
+        d = datetime.date.fromisoformat(a[1]) if len(a) > 1 else today
+        mon = d - datetime.timedelta(days=d.weekday())
+        y, w, _ = mon.isocalendar()
+        roll('weekly', '%d-W%02d' % (y, w), [mon + datetime.timedelta(days=i) for i in range(7)], '周')
+    elif a[0] == 'monthly':
+        ym = a[1] if len(a) > 1 else today.strftime('%Y-%m')
+        y, m = map(int, ym.split('-'))
+        n = calendar.monthrange(y, m)[1]
+        roll('monthly', '%d-%02d' % (y, m), [datetime.date(y, m, i) for i in range(1, n + 1)], '月')
+    else:
+        print(__doc__); sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()

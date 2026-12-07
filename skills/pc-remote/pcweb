@@ -26,6 +26,7 @@
 #   会话 = $PCWEB_SESSION，没设就用 Claude 会话 id 的前 8 位；第一次用到浏览器时自动新开一个属于本会话的窗口。
 #   不指定标签时只会用本会话自己的标签，绝不会拿别人的；new 也是新开本会话的窗口。
 #   PCWEB_ID=标签ID前缀 / PCWEB_TAB=序号 仍可显式指定（指定别人的标签时自己负责）。
+#   PCWEB_PROFILE=N：用第 N 套专用 Chrome（端口 9222+N、%LOCALAPPDATA%\ClaudeChromeN），同一网站登录另一个账号时用；先 PCWEB_PROFILE=N pcweb start
 set -e
 HOST=${PCCTL_HOST:-mac}; OUT=${PCCTL_DIR:-$HOME/.cache/pcctl}; mkdir -p "$OUT"
 SESS=${PCWEB_SESSION:-${CLAUDE_CODE_SESSION_ID:0:8}}; SESS=${SESS:-shared}; SESS=${SESS//[^A-Za-z0-9_-]/}
@@ -100,14 +101,18 @@ function Ev($js){ $r=Cdp (Pick) 'Runtime.evaluate' @{expression=$js;returnByValu
 PS
 )
 run(){ mkdir -p "$OUT/sess"; : > "$OUT/sess/$SESS"
-  tsx sh $HOST "$CDP
+  local C="$CDP" A="$1"
+  if [[ -n $PCWEB_PROFILE ]]; then  # 第二套专用 Chrome：端口 9222+N、配置目录 ClaudeChromeN（各自登录不同账号）
+    C=${C//9222/$((9222+PCWEB_PROFILE))}; C=${C//ClaudeChrome/ClaudeChrome$PCWEB_PROFILE}
+    A=${A//9222/$((9222+PCWEB_PROFILE))}; A=${A//ClaudeChrome/ClaudeChrome$PCWEB_PROFILE}; fi
+  tsx sh $HOST "$C
 \$env:PCWEB_SESSION='$SESS'
 ${PCWEB_TAB:+\$env:PCWEB_TAB='$PCWEB_TAB'}
 ${PCWEB_ID:+\$env:PCWEB_ID='$PCWEB_ID'}
 ${PCWEB_MAX:+\$env:PCWEB_MAX='$PCWEB_MAX'}
 ${PCWEB_IDLE_H:+\$env:PCWEB_IDLE_H='$PCWEB_IDLE_H'}
 ${NOPRE:-Pre}
-$1" }
+$A" }
 b64(){ printf '%s' "$1" | base64 }
 dec(){ echo "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$(b64 "$1")'))" }
 cmd=$1; shift || true

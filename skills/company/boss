@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+"""boss — 员工（会话）向老板（用户）上报，统一进总控台。老板只看总控台，写在自己聊天里他很可能错过。
+
+  boss ask "要老板拍板的事（说清背景、你的建议）" [--opt 选项A --opt 选项B …] [--urgent]
+        请示。进总控台「待我处理」，老板笔记本弹常驻通知；老板回复后，答复会自动推回本会话。
+        提交后不要干等：先做不依赖这个决定的部分，做完就结束这一轮。
+  boss fyi "进展 / 风险 / 值得老板知道的事"      知会，不需要回复（会进当天汇报）
+  boss done "做完了什么、产物在哪、还剩什么"      完成汇报
+  boss ls                                        看本会话提交过、还没答复的请示
+
+在会话台的会话里运行（靠 CLAUDE_CODE_SESSION_ID 认出是哪位员工）。
+"""
+import json, os, sys, socket, http.client
+
+SOCK = os.path.expanduser('~/claude-ui/run/ui.sock')
+
+
+class C(http.client.HTTPConnection):
+    def __init__(s): super().__init__('x', timeout=30)
+    def connect(s): s.sock = socket.socket(socket.AF_UNIX); s.sock.connect(SOCK)
+
+
+def api(m, p, b=None):
+    c = C(); c.request(m, p, json.dumps(b, ensure_ascii=False).encode() if b is not None else None,
+                       {'Host': '127.0.0.1:18765', 'X-CUI': '1', 'Content-Type': 'application/json'})
+    return json.loads(c.getresponse().read())
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ('-h', '--help'):
+        print(__doc__); return
+    sid = os.environ.get('CLAUDE_CODE_SESSION_ID', '')
+    if not sid:
+        sys.exit('要在会话台的会话里运行（没有 CLAUDE_CODE_SESSION_ID）')
+    cmd = a[0]
+    if cmd == 'ls':
+        r = api('GET', '/api/company/inbox')
+        mine = [x for x in r.get('asks', []) if x['sid'] == sid]
+        print('\n'.join('[%s] %s' % (x['id'], x['text'][:120]) for x in mine) or '没有待答复的请示')
+        return
+    if cmd not in ('ask', 'fyi', 'done') or len(a) < 2:
+        print(__doc__); sys.exit(1)
+    opts, urgent, text, i = [], False, [], 1
+    while i < len(a):
+        if a[i] == '--opt' and i + 1 < len(a):
+            opts.append(a[i + 1]); i += 2
+        elif a[i] == '--urgent':
+            urgent = True; i += 1
+        else:
+            text.append(a[i]); i += 1
+    r = api('POST', '/api/company/post', {'sid': sid, 'kind': cmd, 'text': ' '.join(text), 'options': opts, 'urgent': urgent})
+    if r.get('error'):
+        sys.exit('没交上去：' + r['error'])
+    print({'ask': '已提交老板（编号 %s）。老板在总控台回复后，答复会自动推回本会话。先做不依赖这个决定的部分，做完就结束这一轮，别干等。',
+           'fyi': '已知会老板（编号 %s），会进当天汇报。',
+           'done': '完成汇报已交到总控台（编号 %s）。'}[cmd] % r['id'])
+
+
+if __name__ == '__main__':
+    main()
