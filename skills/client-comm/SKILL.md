@@ -13,6 +13,7 @@ description: 客户沟通手册（公司后勤组维护）：以公司或老板�
 | 各对象怎么说（客户老板、HR、技术负责人、合作方、陌生人首次接触） | [references/audiences.md](references/audiences.md) |
 | 真实案例：哪些说法有效、哪些翻车，怎么改 | [references/cases.md](references/cases.md) |
 | 拿来就能改的模板（开场、问需求、确认、请示过渡、拒绝、跟进、收尾、英文） | [references/templates.md](references/templates.md) |
+| **外包定制获客话术包**（模方合作伙伴身份：BOSS/小红书/闲鱼开场、问需求清单、价格工期见面过渡句、婉拒、跟进） | [references/outsourcing.md](references/outsourcing.md) |
 
 ---
 

@@ -281,6 +281,11 @@ def alert(d):
         out.append(f"【每日复查 {day}】已用 {d['used_pct']}%，剩 {d['left_pct']}%，{d['hours_left']} 小时后重置：跑 budget 看各组节奏，偏差大就调预算并告诉组长。")
     target = 95.0
     lo = max(d['proj3h'], d['proj24h']); hi = d['proj3h']
+    plan = bud.get('plan') or {}
+    if plan and now < plan['until']:  # 冲刺：until 前集中花，之后只留 after% 日常运转
+        hu = (plan['until'] - now) / 3600
+        at = d['used_pct'] + d['rate3h'] * hu
+        hi = lo = at + plan['after']
     f5 = d['five_hour']['used'] * 100
     if d['hours_left'] > 3 and lo < 85 and due('low', 3 * 3600):
         extra = target - lo
