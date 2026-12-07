@@ -1,0 +1,39 @@
+# callcue（通话提词器）
+
+微信语音/视频通话时，实时听对方说话，几秒内给出一句可以照着念的台词（面试 / 客户沟通两套模板）。
+
+## 结构
+```
+笔记本 callcue.py（tkinter 置顶小窗）
+  ├─ 采音：soundcard，WASAPI loopback = 对方，默认麦克风 = 自己；能量断句（停顿 0.8s 算一句），说话中每 0.5s 先发一块
+  ├─ 识别（可替换）：mini（音频发到 mini，whisper-large-v3-turbo，默认）| aliyun（百炼 paraformer-realtime-v2，笔记本直连，
+  │                 Key 在 Windows 凭据管理器 callcue-dashscope；有 Key 自动用，连不上自动退回 mini）
+  └─ ssh -L 127.0.0.1:47391 → mini ~/.callcue/brain.sock（远端命令 brain.sh：没在跑就拉起大脑，连接断开即结束）
+mini brain.py（~/.venvs/callcue，按需拉起，30 分钟没连接自己退出）
+  ├─ mlx-whisper 识别（单线程，模型缓存在 ~/data 的 HF 缓存）
+  └─ 每通电话一个常驻 `claude -p --input-format stream-json` 进程（haiku，无工具、不存会话），开通话时先预热一轮
+```
+协议见 brain.py 文件头。配置：mini `~/.callcue/config.json`（model、asr_repo、各模板读的背景资料文件），
+笔记本 `%LOCALAPPDATA%\callcue\config.json`（覆盖 callcue.py 里的 DEFAULT_CONF：ssh 主机、端口、silence、font、asr）。
+
+## 部署 / 更新笔记本端
+```bash
+tsx push mac -f ~/tools/callcue/client/callcue.py -d 'C:\Users\<用户>\AppData\Local\callcue'
+tsx sh mac 'python -m pip install --user -i https://pypi.tuna.tsinghua.edu.cn/simple soundcard'   # 只需一次；websocket-client、numpy 已有
+```
+快捷方式：`%LOCALAPPDATA%\callcue\通话提词器.lnk`（pythonw callcue.py），已 desk put 到桌面「05 代码项目/通话提词器」。
+
+## 测试
+- `python callcue.py --selftest`：采 15 秒两路音量 + 连一次大脑
+- `python callcue.py --file x.wav`：把 16k 单声道 wav 按实时节奏喂给断句器 → 大脑，打印识别、台词、延迟（不出声）
+- `pythonw callcue.py --demo x.wav`：开窗口、自动开始、小音量用扬声器播放 wav 让 loopback 采（会出声、会弹窗，先 `pcctl lock`）
+- `python callcue.py --cloudtest`：测阿里云连通（没 Key 用假 Key，应 401）
+- mini：`brain.sh ensure|stop`，日志 `~/.callcue/brain.log`；笔记本日志 `%LOCALAPPDATA%\callcue\callcue.log`（含每句延迟）
+
+实测（2026-12-07，mini 识别）：对方说完 → 首字 2.3–2.8s，→ 整句约 3.1s；其中断句等待 0.8s、识别 0.4s、出台词首字 0.65s，其余是中转网络。
+
+## 注意
+- 默认不录音；文字记录只在勾选时存笔记本 文档\callcue记录\。通话背景存 %LOCALAPPDATA%\callcue\background.txt。
+- API Key 只在凭据管理器里，代码每次读出来直接用，不写文件、不打日志。
+- 出台词走本账号 Claude 额度（haiku，每句一轮，很少）。
+- 外放时麦克风会收进对方声音（对方说话期间已屏蔽麦克风，停顿时仍可能误收），建议戴耳机。

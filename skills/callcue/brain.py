@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""callcue 大脑（mini 侧）：监听 ~/.callcue/brain.sock，收笔记本发来的语音片段/文字，
+本地识别（mlx-whisper）后交给常驻的 claude 进程（stream-json）流式生成下一句台词。
+
+协议：每行一个 JSON。
+ 客户端 → 大脑
+  {"t":"hello"}
+  {"t":"start","mode":"interview|client","background":"…"}      开始一通电话（重建 claude 进程）
+  {"t":"audio","who":"other|me","seg":n,"pcm":"<base64 int16 16k mono>"}   一段说完的话
+  {"t":"text","who":"other|me","text":"…"}                         笔记本已识别好的文字（云识别时用）
+  {"t":"again"} 换个说法   {"t":"pause","on":true|false}   {"t":"stop"}
+ 大脑 → 客户端
+  {"t":"hello","ok":true,"asr":"mlx-whisper"}  {"t":"text","who","seg","text","asr_ms"}
+  {"t":"cue_start","id"} {"t":"cue_delta","id","d"} {"t":"cue_end","id","first_ms","total_ms"}
+  {"t":"status","msg"} {"t":"err","msg"}
+"""
+import asyncio, base64, json, os, re, signal, sys, threading, time, queue
+from pathlib import Path
+
+HOME = Path.home()
+D = HOME / ".callcue"
+SOCK = D / "brain.sock"
+CFG = D / "config.json"
+LOG = D / "brain.log"
+CLAUDE = str(HOME / ".local/bin/claude")
+IDLE_EXIT = 30 * 60          # 没有连接 30 分钟后自己退出（按需由笔记本拉起）
+
+def log(*a):
+    with open(LOG, "a") as f:
+        print(time.strftime("%m-%d %H:%M:%S"), *a, file=f)
+
+def load_cfg():
+    try:
+        return json.loads(CFG.read_text())
+    except Exception:
+        return {}
+
+# ---------------- 识别：单线程跑 mlx-whisper ----------------
+JUNK = re.compile(r"(字幕|谢谢观看|订阅|点赞|明镜|Amara|请不吝|中文字幕)")
+
+class ASR:
+    def __init__(self, repo):
+        self.repo = repo
+        self.q = queue.Queue()
+        self.ready = False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        import numpy as np, mlx_whisper
+        t = time.time()
+        mlx_whisper.transcribe(np.zeros(16000, np.float32), path_or_hf_repo=self.repo, language="zh")
+        self.ready = True
+        log(f"asr warm {time.time()-t:.1f}s {self.repo}")
+        while True:
+            pcm, cb = self.q.get()
+            t = time.time()
+            a = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768
+            pk = float(np.percentile(np.abs(a), 99.5)) if len(a) else 0
+            if 0 < pk < 0.3:
+                a = a * min(0.5 / pk, 30.0)           # 对方声音小时先放大，免得开头被当成静音
+            try:
+                r = mlx_whisper.transcribe(a, path_or_hf_repo=self.repo, language="zh",
+                                           initial_prompt="以下是普通话的句子，使用简体中文。",
+                                           condition_on_previous_text=False, temperature=0.0,
+                                           no_speech_threshold=0.6)
+                segs = [s for s in r.get("segments", []) if s.get("no_speech_prob", 0) < 0.8]
+                text = "".join(s["text"] for s in segs).strip()
+                if JUNK.search(text):
+                    text = ""
+            except Exception as e:
+                log("asr error", e); text = ""
+            cb(text, int((time.time() - t) * 1000))
+
+    def submit(self, pcm, cb):
+        self.q.put((pcm, cb))
+
+# ---------------- 台词：常驻 claude 进程 ----------------
+COMMON = """你是“实时通话提词器”。用户老板正在用微信语音/视频和对方通话，你根据通话记录，写出老板【下一句】可以照着直接念出来的话。
+输出规则（必须遵守）：
+- 只输出台词本身：不加引号、不加“老板：”之类前缀、不解释、不加括号备注、不用 markdown。
+- 1–3 句、不分段，口语化、自然、简短（一般不超过 50 字；对方要求自我介绍或详细讲时最多 100 字，说完可留一句“您想听哪部分细节？”），像真人在电话里说话。
+- 对方提问就直接回答；对方在陈述就简短回应再推进一步（必要时追问一个具体问题）。
+- 绝不编造经历、数据、成果、公司名、时间。只用下面给出的真实背景；背景里没有的，诚实说没做过或不确定，再说相关能力或愿意学。
+- 碰到报价、价格、薪资、承诺工期/交付时间、签约、付款、见面、入职日期等：不给具体数字或承诺，用稳妥说法，例如“这个我确认一下，稍后给您准确答复”。
+- 识别文字可能有错别字或断句不全，按语义理解；对方话明显没说完时，只给一个简短承接，例如“嗯，您说”。
+- “我：”开头的行是老板实际说过的话，接着他的话往下说，不要重复他已经说过的内容。"""
+
+MODES = {
+    "interview": "场景：求职面试（多为远程实习/兼职的电话或视频面试）。语气：礼貌、真诚、有条理，用“您”。回答尽量“结论 + 一个具体例子”。",
+    "client": "场景：和客户/合作方沟通业务。语气：偏正式、有啥说啥、不绕弯，全程用“您”，称呼“X总/X经理/X老师”，不用“亲”“哥”等。"
+              "身份按通话背景里写的说（默认：大单说“北京模方科技的合作伙伴，模方团队负责开发和维护”，小单说“我们是做软件定制的小团队”；不说“我们就是模方”）。"
+              "多问清需求（做什么、给谁用、现在怎么做的、期望时间、预算范围由对方说）。报价/工期/合同一律：“我先把需求确认清楚，再给您准确的报价和时间。”",
+}
+
+def read_profile(cfg, mode):
+    out = []
+    for p in cfg.get("profile_files", {}).get(mode, []):
+        try:
+            out.append(Path(os.path.expanduser(p)).read_text()[:8000])
+        except Exception as e:
+            log("profile read fail", p, e)
+    return "\n\n".join(out)
+
+def clean_env():
+    env = dict(os.environ)
+    for k in list(env):
+        if k.startswith("CLAUDE_CODE_") or k in ("CLAUDECODE", "CLAUDE_UI", "CLAUDE_PID", "AI_AGENT"):
+            env.pop(k)
+    return env
+
+class Call:
+    """一通电话：一个常驻 claude 进程 + 待发送的通话记录。"""
+    def __init__(self, send, mode, background, model):
+        self.send, self.mode, self.model = send, mode, model
+        cfg = load_cfg()
+        prof = read_profile(cfg, mode)
+        self.system = (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
+                       ("\n\n【这通电话的背景（老板通话前填写）】\n" + background.strip() if background.strip() else "") +
+                       ("\n\n【老板的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
+        self.pending = []          # 还没交给模型的新通话记录
+        self.busy = False
+        self.again = False
+        self.paused = False
+        self.cue_id = 0
+        self.proc = None
+
+    async def ensure(self):
+        if self.proc and self.proc.returncode is None:
+            return
+        work = D / "work"; work.mkdir(exist_ok=True)
+        self.proc = await asyncio.create_subprocess_exec(
+            CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+            "--include-partial-messages", "--verbose", "--model", self.model, "--tools", "",
+            "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
+            "--disable-slash-commands", "--system-prompt", self.system,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            cwd=str(work), env=clean_env(), limit=4 * 1024 * 1024)
+        log("claude started", self.proc.pid, self.model)
+
+    def add(self, who, text):
+        self.pending.append(("对方：" if who == "other" else "我：") + text)
+        if who == "other" and not self.paused:
+            self.kick()
+
+    def regen(self):
+        self.again = True
+        self.kick()
+
+    def kick(self):
+        if not self.busy:
+            self.busy = True
+            asyncio.get_event_loop().create_task(self._turn())
+
+    async def _turn(self):
+        try:
+            while self.pending or self.again:
+                if self.paused and not self.again:
+                    break
+                lines, self.pending = self.pending, []
+                msg = ""
+                if lines:
+                    msg += "【新的通话记录】\n" + "\n".join(lines) + "\n\n"
+                msg += ("上一句台词换一个说法（换个角度，同样简短）。" if self.again and not lines
+                        else "请写出我接下来要说的话。")
+                self.again = False
+                await self._ask(msg)
+        except Exception as e:
+            log("turn error", repr(e)); await self.send({"t": "err", "msg": f"出台词失败：{e}"})
+            if self.proc:
+                try: self.proc.kill()
+                except Exception: pass
+                self.proc = None
+        finally:
+            self.busy = False
+
+    async def warm(self):
+        """开通话时先空跑一轮，把系统提示词放进缓存（否则第一句要多等 3 秒）。"""
+        self.busy = True
+        try:
+            await self._ask("（通话马上开始。现在只回复一个字：好）", silent=True)
+        except Exception as e:
+            log("warm fail", e)
+        finally:
+            self.busy = False
+        if self.pending or self.again:
+            self.kick()
+
+    async def _ask(self, msg, silent=False):
+        await self.ensure()
+        self.cue_id += 1; cid = self.cue_id
+        t0 = time.time(); first = None
+        self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": msg}}, ensure_ascii=False) + "\n").encode())
+        await self.proc.stdin.drain()
+        if not silent:
+            await self.send({"t": "cue_start", "id": cid})
+        while True:
+            line = await asyncio.wait_for(self.proc.stdout.readline(), 60)
+            if not line:
+                raise RuntimeError("claude 进程退出")
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if ev.get("type") == "stream_event":
+                d = ev.get("event", {})
+                if not silent and d.get("type") == "content_block_delta" and d.get("delta", {}).get("type") == "text_delta":
+                    if first is None:
+                        first = time.time() - t0
+                    await self.send({"t": "cue_delta", "id": cid, "d": d["delta"]["text"]})
+            elif ev.get("type") == "result":
+                if silent:
+                    log(f"warm {time.time()-t0:.1f}s"); return
+                if ev.get("is_error"):
+                    await self.send({"t": "err", "msg": str(ev.get("result"))[:200]})
+                await self.send({"t": "cue_end", "id": cid, "first_ms": int((first or 0) * 1000),
+                                 "total_ms": int((time.time() - t0) * 1000)})
+                return
+
+    def close(self):
+        if self.proc and self.proc.returncode is None:
+            try: self.proc.kill()
+            except Exception: pass
+
+# ---------------- 服务 ----------------
+class Brain:
+    def __init__(self):
+        cfg = load_cfg()
+        self.model = cfg.get("model", "claude-haiku-5-5")
+        self.asr = ASR(cfg.get("asr_repo", "mlx-community/whisper-large-v3-turbo"))
+        self.conns = 0
+        self.last = time.time()
+
+    async def handle(self, reader, writer):
+        self.conns += 1
+        loop = asyncio.get_event_loop()
+        lock = asyncio.Lock()
+        call = None
+        parts = {}
+
+        async def send(obj):
+            async with lock:
+                writer.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
+                await writer.drain()
+
+        def send_threadsafe(obj):
+            asyncio.run_coroutine_threadsafe(send(obj), loop)
+
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                try:
+                    m = json.loads(line)
+                except Exception:
+                    continue
+                t = m.get("t")
+                if t == "hello":
+                    await send({"t": "hello", "ok": True, "asr": "mlx-whisper", "asr_ready": self.asr.ready, "model": self.model})
+                elif t == "start":
+                    if call: call.close()
+                    call = Call(send, m.get("mode", "interview"), m.get("background", ""), m.get("model") or self.model)
+                    await call.ensure()
+                    call.busy = True; loop.create_task(call.warm())
+                    await send({"t": "status", "msg": "大脑就绪" + ("" if self.asr.ready else "（识别模型加载中）")})
+                elif t == "audio" and call:
+                    who, seg = m.get("who", "other"), m.get("seg")
+                    key = (who, seg)
+                    if m.get("part"):                      # 边说边传的块，先攒着
+                        parts.setdefault(key, []).append(base64.b64decode(m["pcm"])); continue
+                    pcm = b"".join(parts.pop(key, [])) + base64.b64decode(m["pcm"])
+                    if m.get("drop") or len(pcm) < 16000 * 2 * 0.3:
+                        continue
+                    def done(text, ms, who=who, seg=seg, c=call):
+                        send_threadsafe({"t": "text", "who": who, "seg": seg, "text": text, "asr_ms": ms})
+                        if text:
+                            loop.call_soon_threadsafe(c.add, who, text)
+                    self.asr.submit(pcm, done)
+                elif t == "text" and call and m.get("text"):
+                    call.add(m.get("who", "other"), m["text"])
+                elif t == "again" and call:
+                    call.regen()
+                elif t == "pause" and call:
+                    call.paused = bool(m.get("on"))
+                elif t == "stop":
+                    if call: call.close(); call = None
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            if call: call.close()
+            self.conns -= 1
+            self.last = time.time()
+            writer.close()
+
+    async def idle_watch(self):
+        while True:
+            await asyncio.sleep(60)
+            if self.conns == 0 and time.time() - self.last > IDLE_EXIT:
+                log("idle exit"); os._exit(0)
+
+async def main():
+    D.mkdir(mode=0o700, exist_ok=True)
+    if SOCK.exists():
+        SOCK.unlink()
+    b = Brain()
+    srv = await asyncio.start_unix_server(b.handle, path=str(SOCK), limit=16 * 1024 * 1024)
+    os.chmod(SOCK, 0o600)
+    (D / "brain.pid").write_text(str(os.getpid()))
+    log("brain up", os.getpid())
+    asyncio.get_event_loop().create_task(b.idle_watch())
+    async with srv:
+        await srv.serve_forever()
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
+    asyncio.run(main())
