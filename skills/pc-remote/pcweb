@@ -15,6 +15,13 @@
 #   pcweb shot               当前页截图（不需要窗口在前台），打印本地 png 路径
 #   pcweb adopt ID前缀|序号   把一个已有标签（比如已登录的教学网页面）接管为本会话的当前标签；别的会话正占着的不让接管
 #   pcweb mine               只列出本会话自己的标签
+# 标签收纳（2026-12-06，详见 browser-tidy 技能）：
+#   pcweb done               本会话用完浏览器了：关掉本会话所有没标记保留的标签
+#   pcweb pin [序号|ID前缀] [备注] [--user]   标记保留（默认当前标签；--user 表示用户要留）；pcweb unpin [序号|ID前缀]；pcweb pins
+#   pcweb tidy [--unowned] [--dry]   立即回收：闲置超过 PCWEB_IDLE_H（默认 3）小时的会话的标签、空白页；--unowned 连无主标签也关
+#   自动：每次调用顺带（10 分钟最多一次）回收闲置会话的标签；点链接弹出的新标签自动归开它的会话；
+#   pcweb new 时本会话未保留的标签超过 PCWEB_MAX（默认 3）个就关最旧的；会话结束时 SessionEnd 钩子自动 done。
+#   永远不关：标记保留的、每个保活网站（sess\keepsites.txt，默认教学网）留一个、最后一个标签。
 # 多会话隔离（2026-12-06）：每个会话有自己的窗口和“当前标签”，互不干扰。
 #   会话 = $PCWEB_SESSION，没设就用 Claude 会话 id 的前 8 位；第一次用到浏览器时自动新开一个属于本会话的窗口。
 #   不指定标签时只会用本会话自己的标签，绝不会拿别人的；new 也是新开本会话的窗口。
@@ -31,7 +38,40 @@ function KK{ if($env:PCWEB_SESSION){$env:PCWEB_SESSION}else{'shared'} }
 function Own{ $f="$SD\$(KK).own"; if(Test-Path $f){ @(Get-Content $f | ?{$_}) } else { @() } }
 function SetCur($id){ Set-Content "$SD\$(KK).cur" $id; $o=@(Own); if($o -notcontains $id){ Add-Content "$SD\$(KK).own" $id } }
 function Owner($id){ foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ if(@(Get-Content $f.FullName) -contains $id){ return $f.BaseName } }; return $null }
-function Prune{ $live=@(Tabs|%{$_.id}); foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ $keep=@(Get-Content $f.FullName | ?{ $_ -and ($live -contains $_) }); if($keep.Count){ Set-Content $f.FullName $keep } else { Remove-Item $f.FullName; Remove-Item ($f.FullName -replace '\.own$','.cur') -ErrorAction SilentlyContinue } } }
+function Prune{ $live=@(Tabs|%{$_.id}); foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ $keep=@(Get-Content $f.FullName | ?{ $_ -and ($live -contains $_) }); if($keep.Count){ Set-Content $f.FullName $keep } else { Remove-Item $f.FullName; Remove-Item ($f.FullName -replace '\.own$','.cur') -ErrorAction SilentlyContinue } }
+  if(Test-Path "$SD\pins.tsv"){ $p=@(Get-Content "$SD\pins.tsv" -Encoding UTF8|?{ $_ -and ($live -contains ($_ -split "`t")[0]) }); if($p.Count){ Set-Content "$SD\pins.tsv" -Encoding UTF8 $p } else { Remove-Item "$SD\pins.tsv" } } }
+# —— 标签收纳：保留标记、活跃时间、自动归属、回收 ——
+$PF="$SD\pins.tsv"
+function NowS{ [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+function Pins{ if(Test-Path $PF){ @(Get-Content $PF -Encoding UTF8 | ?{$_} | %{ $a=$_ -split "`t"; [pscustomobject]@{id=$a[0];who=$a[1];note=$a[2];t=$a[3]} }) } else { @() } }
+function SavePins($p){ if(@($p).Count){ Set-Content $PF -Encoding UTF8 (@($p)|%{ "$($_.id)`t$($_.who)`t$($_.note)`t$($_.t)" }) } elseif(Test-Path $PF){ Remove-Item $PF } }
+function KeepSites{ $f="$SD\keepsites.txt"; if(-not (Test-Path $f)){ Set-Content $f -Encoding UTF8 'https://course.pku.edu.cn/*' }; @(Get-Content $f -Encoding UTF8 | ?{$_ -and $_ -notmatch '^#'}) }
+function Touch{ Set-Content "$SD\$(KK).last" (NowS) }
+function IdleH($k){ $fs=@("$SD\$k.last","$SD\$k.cur","$SD\$k.own")|?{Test-Path $_}|%{(Get-Item $_).LastWriteTime}|sort -Descending; if(-not $fs){return 999}; [math]::Round(((Get-Date)-$fs[0]).TotalHours,1) }
+function BrowserWs{ ((Invoke-WebRequest -UseBasicParsing http://127.0.0.1:9222/json/version).Content|ConvertFrom-Json).webSocketDebuggerUrl }
+# 点链接弹出的新标签（openerId）归开它的那个会话
+function Attrib{ $r=CdpUrl (BrowserWs) 'Target.getTargets' @{}; $x=@($r.result.targetInfos|?{$_.type -eq 'page' -and $_.openerId})
+  for($pass=0;$pass -lt 3;$pass++){ foreach($i in $x){ if(-not (Owner $i.targetId)){ $o=Owner $i.openerId; if($o){ Add-Content "$SD\$o.own" $i.targetId } } } } }
+function Protected($t){ $p=@(Pins|%{$_.id}); foreach($pat in KeepSites){ $m=@($t|?{$_.url -like $pat}); if($m.Count -and -not @($m|?{$p -contains $_.id}).Count){ $p+=$m[0].id } }; $p }
+function CloseIds($ids,$why){ $t=@(Tabs); $prot=@(Protected $t); $left=$t.Count; $cur=$null; $out=@()
+  foreach($id in @($ids|select -Unique)){ if($prot -contains $id){continue}; $m=$t|?{$_.id -eq $id}; if(-not $m){continue}; if($left -le 1){ $out+="（最后一个标签不关）"; break }
+    try{ Invoke-WebRequest -UseBasicParsing ("http://127.0.0.1:9222/json/close/"+$id)|Out-Null; $left--; $out+="已关 {$($id.Substring(0,8))} [$why] $($m.title)" }catch{} }
+  if($out.Count){ Start-Sleep -m 300; Prune }; $out }
+function IsBlank($u){ $u -eq 'about:blank' -or $u -like 'chrome://newtab*' -or $u -like 'chrome://new-tab-page*' }
+# 回收：闲置会话的标签、无主空白页；$Unowned 时连无主标签一起
+function TidyRun([switch]$Unowned,[switch]$Dry){ $lim=[double]$(if($env:PCWEB_IDLE_H){$env:PCWEB_IDLE_H}else{3}); $me=KK; $t=@(Tabs); $ids=@(); $why=@{}
+  foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ $k=$f.BaseName; if($k -eq $me){continue}; $h=IdleH $k
+    if($h -ge $lim){ foreach($id in @(Get-Content $f.FullName|?{$_})){ $ids+=$id; $why[$id]="会话 $k 闲置 ${h}h" } } }
+  foreach($x in $t){ if(-not (Owner $x.id)){ if(IsBlank $x.url){ $ids+=$x.id; $why[$x.id]='空白页' } elseif($Unowned){ $ids+=$x.id; $why[$x.id]='无主' } } }
+  if($Dry){ $prot=@(Protected $t); return @($ids|select -Unique|?{$prot -notcontains $_}|%{ $i=$_; $m=$t|?{$_.id -eq $i}; if($m){"将关 {$($i.Substring(0,8))} [$($why[$i])] $($m.title)"} }) }
+  $o=@(); foreach($id in @($ids|select -Unique)){ $o+=CloseIds @($id) $why[$id] }; $o }
+function AutoGc{ $g="$SD\gc.last"; if((Test-Path $g) -and ((Get-Date)-(Get-Item $g).LastWriteTime).TotalMinutes -lt 10){return}; Set-Content $g (NowS); TidyRun ; Get-ChildItem $SD -Filter *.last -ErrorAction SilentlyContinue | ?{ -not (Test-Path ($_.FullName -replace '\.last$','.own')) -and ((Get-Date)-$_.LastWriteTime).TotalHours -gt 24 } | Remove-Item -ErrorAction SilentlyContinue }
+# 本会话没标记保留的标签超过上限时关最旧的（当前标签不关）
+function Cap{ $max=[int]$(if($env:PCWEB_MAX){$env:PCWEB_MAX}else{3}); $live=@(Tabs|%{$_.id}); $pins=@(Pins|%{$_.id}); $cur=if(Test-Path "$SD\$(KK).cur"){Get-Content "$SD\$(KK).cur"}
+  $mine=@(Own|?{ ($live -contains $_) -and ($pins -notcontains $_) }); $n=$mine.Count-$max; if($n -le 0){return}
+  $old=@($mine|?{$_ -ne $cur}|select -First $n); CloseIds $old "本会话超过 $max 个标签，关最旧的" | %{ [Console]::Error.WriteLine($_) } }
+function Pre{ try{ Touch; Attrib; AutoGc | %{ [Console]::Error.WriteLine('[收纳] '+$_) } }catch{} }
+function TabArg($q){ $t=@(Tabs); if(-not $q){ return (Pick -NoCreate) }; $m= if($q -match '^\d+$'){ $t[[int]$q] } else { $t|?{$_.id -like ($q+'*')}|select -First 1 }; if(-not $m){ throw ('没有这个标签: '+$q) }; $m }
 function CdpUrl($wsurl,$method,$params){
   $ws=New-Object System.Net.WebSockets.ClientWebSocket; $ws.Options.KeepAliveInterval=[TimeSpan]::Zero
   $ws.ConnectAsync([Uri]$wsurl,[Threading.CancellationToken]::None).Wait()
@@ -59,10 +99,14 @@ function Pick([switch]$NoCreate){ $t=@(Tabs)
 function Ev($js){ $r=Cdp (Pick) 'Runtime.evaluate' @{expression=$js;returnByValue=$true;awaitPromise=$true}; if($r.result.exceptionDetails){'JS错误: '+$r.result.exceptionDetails.exception.description}else{$v=$r.result.result.value; if($v -is [string]){$v}else{$v|ConvertTo-Json -Depth 6}} }
 PS
 )
-run(){ tsx sh $HOST "$CDP
+run(){ mkdir -p "$OUT/sess"; : > "$OUT/sess/$SESS"
+  tsx sh $HOST "$CDP
 \$env:PCWEB_SESSION='$SESS'
 ${PCWEB_TAB:+\$env:PCWEB_TAB='$PCWEB_TAB'}
 ${PCWEB_ID:+\$env:PCWEB_ID='$PCWEB_ID'}
+${PCWEB_MAX:+\$env:PCWEB_MAX='$PCWEB_MAX'}
+${PCWEB_IDLE_H:+\$env:PCWEB_IDLE_H='$PCWEB_IDLE_H'}
+${NOPRE:-Pre}
 $1" }
 b64(){ printf '%s' "$1" | base64 }
 dec(){ echo "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$(b64 "$1")'))" }
@@ -74,13 +118,26 @@ case $cmd in
 try{Tabs|Out-Null;'专用 Chrome 已在运行'}catch{Start-Process \$exe -ArgumentList '--remote-debugging-port=9222','--remote-debugging-address=127.0.0.1',\"\`\"--user-data-dir=\$p\\Profile\`\"\",'--no-first-run','--no-default-browser-check','--disable-features=CalculateNativeWinOcclusion','--disable-backgrounding-occluded-windows',\$($(dec "$U")); \$ok=\$false; 1..15|%{ if(-not \$ok){ Start-Sleep 1; try{Tabs|Out-Null; \$ok=\$true}catch{} } }; if(-not \$ok){throw '启动后 9222 端口没有响应'}; '已启动专用 Chrome'}" ;;
   close) run '$t=Pick -NoCreate; $o=Owner $t.id; if($o -and $o -ne (KK) -and -not $env:PCWEB_ID -and -not $env:PCWEB_TAB){ throw "这个标签属于别的会话（$o），不关" }
 Invoke-WebRequest -UseBasicParsing ("http://127.0.0.1:9222/json/close/"+$t.id)|Out-Null; Start-Sleep -m 300; Prune; "closed "+$t.title' ;;
-  tabs) run 'Prune; $me=KK; $i=0; Tabs | % { $o=Owner $_.id; $tag= if($o -eq $me){"★本会话"} elseif($o){"会话 $o"} else {"无主"}; "[$i] {$($_.id.Substring(0,8))} [$tag] $($_.title)  $($_.url)"; $i++ }' ;;
+  tabs) run 'Prune; $me=KK; $i=0; $pins=@(Pins); Tabs | % { $id=$_.id; $o=Owner $id; $tag= if($o -eq $me){"★本会话"} elseif($o){"会话 $o 闲置$(IdleH $o)h"} else {"无主"}; $p=$pins|?{$_.id -eq $id}|select -First 1; $pt= if($p){" 📌保留($($p.who)$(if($p.note){": "+$p.note}))"}else{""}; "[$i] {$($id.Substring(0,8))} [$tag]$pt $($_.title)  $($_.url)"; $i++ }' ;;
   mine) run 'Prune; $me=KK; $cur=if(Test-Path "$SD\$me.cur"){Get-Content "$SD\$me.cur"}; $o=@(Own); $n=0; Tabs | ?{ $o -contains $_.id } | % { $n++; $c= if($_.id -eq $cur){"（当前）"}else{""}; "{$($_.id.Substring(0,8))}$c $($_.title)  $($_.url)" }; if(-not $n){"本会话还没有标签"}' ;;
   adopt) run "\$q=$(dec "$1"); Prune; \$t=@(Tabs); \$m= if(\$q -match '^\d+\$'){ \$t[[int]\$q] } else { \$t|?{\$_.id -like (\$q+'*')}|select -First 1 }
 if(-not \$m){ throw ('没有这个标签: '+\$q) }; \$o=Owner \$m.id; if(\$o -and \$o -ne (KK)){ throw ('这个标签正被会话 '+\$o+' 使用，不能接管；可以 pcweb new 同样的网址自己开一个') }
 SetCur \$m.id; 'adopted '+\$m.title+'  '+\$m.url" ;;
   open) run "\$u=$(dec "$1"); \$t=Pick; Cdp \$t 'Page.navigate' @{url=\$u}|Out-Null; SetCur \$t.id; Start-Sleep 2; Ev 'document.title+\"  \"+location.href'" ;;
-  new)  run "\$u=$(dec "$1"); \$t=NewWin \$u; Start-Sleep 2; Ev 'document.title+\"  \"+location.href'" ;;
+  new)  run "\$u=$(dec "$1"); \$t=NewWin \$u; Cap; Start-Sleep 2; Ev 'document.title+\"  \"+location.href'" ;;
+  done) run '$o=@(Own); $pins=@(Pins|%{$_.id}); $r=@(CloseIds @($o|?{$pins -notcontains $_}) "本会话用完"); Remove-Item "$SD\$(KK).cur" -ErrorAction SilentlyContinue; $k=@($o|?{$pins -contains $_}); if($r.Count){$r}else{"本会话没有要关的标签"}; if($k.Count){"保留着 $($k.Count) 个标记保留的标签（不再需要就 pcweb unpin）"}' ;;
+  pin|unpin)
+    WHO=agent:$SESS; TGT=""; NOTE=""
+    for a in "$@"; do if [[ $a == --user ]]; then WHO=用户; elif [[ -z $TGT && -z $NOTE && ( $a =~ '^[0-9]+$' || $a =~ '^[0-9A-Fa-f]{4,}$' ) ]]; then TGT=$a; else NOTE="${NOTE:+$NOTE }$a"; fi; done
+    if [[ $cmd == pin ]]; then
+      run "\$m=TabArg ($(dec "$TGT")); \$p=@(Pins|?{\$_.id -ne \$m.id}); \$p+=[pscustomobject]@{id=\$m.id;who=$(dec "$WHO");note=$(dec "$NOTE");t=(Get-Date -f 'MM-dd HH:mm')}; SavePins \$p; '📌 已标记保留 {'+\$m.id.Substring(0,8)+'} '+\$m.title"
+    else
+      run "\$m=TabArg ($(dec "$TGT")); SavePins @(Pins|?{\$_.id -ne \$m.id}); '已取消保留 {'+\$m.id.Substring(0,8)+'} '+\$m.title"
+    fi ;;
+  pins) run '$t=@(Tabs); $p=@(Pins); if(-not $p.Count){"没有标记保留的标签"}; foreach($x in $p){ $m=$t|?{$_.id -eq $x.id}; "{$($x.id.Substring(0,8))} $($x.who) $($x.t) $(if($x.note){"「"+$x.note+"」"}) $($m.title)  $($m.url)" }; "保活网站（各留一个）: "+((KeepSites) -join ", ")' ;;
+  tidy)
+    U=""; D=""; for a in "$@"; do [[ $a == --unowned ]] && U=" -Unowned"; [[ $a == --dry ]] && D=" -Dry"; done
+    NOPRE=Touch run "Attrib; \$r=@(TidyRun$U$D); if(\$r.Count){\$r}else{'没有要回收的标签'}; '现在共 '+@(Tabs).Count+' 个标签'" ;;
   eval) run "Ev ($(dec "$1"))" ;;
   upload)  # pcweb upload 'input[type=file]选择器' 'C:\文件1' ['C:\文件2' …]：同一连接内 Runtime.evaluate 拿 objectId → DOM.setFileInputFiles
     SEL=$1; shift; FL=""; for f in "$@"; do FL="$FL,$(dec "$f")"; done
@@ -121,5 +178,5 @@ foreach(\$ty in 'mouseMoved','mousePressed','mouseReleased'){ Cdp \$t 'Input.dis
     F="$OUT/page_$(date +%H%M%S).png"
     run '$r=Cdp (Pick) "Page.captureScreenshot" @{format="png"}; $p="$env:TEMP\pcweb_shot.png"; [IO.File]::WriteAllBytes($p,[Convert]::FromBase64String($r.result.data)); $p' | tr -d '\r' | tail -1 > "$OUT/pw.txt"
     tsx pull $HOST "$(cat "$OUT/pw.txt")" -d "$OUT" >/dev/null; mv "$OUT/pcweb_shot.png" "$F"; echo "$F" ;;
-  *) sed -n '2,11p' "$0"; exit 1 ;;
+  *) sed -n '2,29p' "$0"; exit 1 ;;
 esac

@@ -28,3 +28,6 @@ description: 远程操作用户自己的 Windows 电脑（也管笔记本合盖�
   `pcweb mine` 只列自己的标签；用完 `pcweb close` 关掉自己的，不会关到别人的。
 - **pcctl 是真实鼠标键盘，只有一套，同一时间只能一个会话用**：每条命令自动排队。连贯的多步操作（截图→点击→输入→发送）
   先 `pcctl lock 秒数`，做完 `pcctl unlock`，中间不会被别的会话插进来；锁超时会自动失效。
+
+## 标签收纳（必读 browser-tidy 技能）
+换网址用 `pcweb open`，少用 `new`；浏览器的活干完执行 `pcweb done`；要留的页面 `pcweb pin 序号 "备注"`（用户要留加 `--user`）。闲置 3 小时的会话标签会被自动回收。

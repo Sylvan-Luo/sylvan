@@ -52,3 +52,11 @@ pcwait [分钟=180]           # 等笔记本能连上（合盖睡着、断线时
 - pcweb：每个会话一个专属窗口和自己的“当前标签”（笔记本上 %LOCALAPPDATA%\ClaudeChrome\sess\<会话>.cur/.own 记录归属），
   `tabs` 标归属，`adopt` 接管无主标签，`mine` 列自己的；不指定标签时不再默认拿第一个标签（那会抢别人的页面）。
 - pcctl：mini 上的锁文件 ~/.cache/pcctl-screen.lock（"会话 到期时间"），每条命令自动排队，多步操作用 `lock`/`unlock`。
+
+## 标签收纳（2026-12-06，技能 browser-tidy）
+- `pcweb done`：本会话用完浏览器，关掉自己所有没保留的标签；`pcweb pin [序号|ID前缀] [备注] [--user]` / `unpin` / `pins`。
+- `pcweb tidy [--unowned] [--dry]`：回收闲置超过 `PCWEB_IDLE_H`（默认 3）小时的会话的标签和无主空白页；`--unowned` 连无主标签一起关（先问用户）。
+- 自动：每次调用前 `Pre` 记活跃时间（sess\<会话>.last）、按 openerId 把弹出的标签归给开它的会话、10 分钟一次自动回收；
+  `new` 后本会话未保留标签超过 `PCWEB_MAX`（默认 3）关最旧的；SessionEnd 钩子 `pcweb-end` 在会话结束时后台 `done`
+  （mini 上 ~/.cache/pcctl/sess/<会话> 是“用过 pcweb”的记号，日志 ~/.cache/pcctl/sessionend.log）。
+- 不关：pins.tsv 里标记保留的、keepsites.txt 每个网站留一个（默认教学网）、最后一个标签。

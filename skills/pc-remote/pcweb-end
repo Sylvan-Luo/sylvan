@@ -1,0 +1,9 @@
+#!/bin/zsh
+# Claude Code SessionEnd 钩子：会话结束时，若它用过 pcweb，就在后台关掉它没标记保留的标签（pcweb done）。
+# 从标准输入读钩子 JSON 里的 session_id；mini 上 ~/.cache/pcctl/sess/<前8位> 是 pcweb 留的“用过”记号。
+J=$(cat); SID=$(printf '%s' "$J" | /usr/bin/python3 -c 'import sys,json;print(json.load(sys.stdin).get("session_id",""))' 2>/dev/null)
+S=${SID:0:8}; M=$HOME/.cache/pcctl/sess/$S
+[[ -n $S && -e $M ]] || exit 0
+rm -f "$M"
+PATH=$HOME/claude-ui/shim:$HOME/.local/bin:/Users/Shared/ClaudeHub/bin:$PATH nohup env PCWEB_SESSION=$S $HOME/.local/bin/pcweb done >> $HOME/.cache/pcctl/sessionend.log 2>&1 &
+exit 0
