@@ -104,7 +104,59 @@ def rec_line(img, box):
 
 
 # ---------- 键鼠 ----------
+_SAVED = None   # 第一次往剪贴板里放东西前，先存下老板原来剪贴板里的文字/图片；restore_clip() 放回去
+
+
+def save_clip():
+    global _SAVED
+    if _SAVED is not None:
+        return
+    _SAVED = {}
+    try:
+        win32clipboard.OpenClipboard()
+        try:
+            html = win32clipboard.RegisterClipboardFormat('HTML Format')
+            for f in (win32clipboard.CF_UNICODETEXT, win32clipboard.CF_DIB, html):
+                if win32clipboard.IsClipboardFormatAvailable(f):
+                    try:
+                        _SAVED[f] = win32clipboard.GetClipboardData(f)
+                    except Exception:
+                        pass
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        pass
+
+
+def restore_clip():
+    global _SAVED
+    if not _SAVED:
+        _SAVED = None
+        return
+    for _ in range(5):
+        try:
+            win32clipboard.OpenClipboard(); break
+        except Exception:
+            time.sleep(0.1)
+    try:
+        win32clipboard.EmptyClipboard()
+        for f, v in _SAVED.items():
+            try:
+                win32clipboard.SetClipboardData(f, v)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        try:
+            win32clipboard.CloseClipboard()
+        except Exception:
+            pass
+    _SAVED = None
+
+
 def set_clip(text):
+    save_clip()
     for _ in range(5):
         try:
             win32clipboard.OpenClipboard(); break

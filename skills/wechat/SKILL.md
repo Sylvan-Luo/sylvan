@@ -26,6 +26,9 @@ description: 用户的微信（Windows 笔记本上的微信 4.x）：看谁私�
 3. 发完看返回的 `verified`；是 false 就去看笔记本上 `%LOCALAPPDATA%\ClaudeWx\last_send.png`
    （`tsx pull mac 'C:\Users\<WinUser>\AppData\Local\ClaudeWx\last_send.png'`），确认发出去没有，照实告诉用户。
 4. 发送时微信会在用户屏幕前台闪 2～3 秒，提前说一句。
+5. **多员工共用（2026-12-07）**：`wx send/sendfile/addfriend/read/show/hide` 自动和 pcctl 共用一把排队锁——别的员工在用鼠标键盘就排队；
+   开始前等老板键鼠停手 20 秒（最多 10 分钟，等不到这次不发、报“老板一直在用电脑”，过会儿再试），做完把焦点还给老板原来的窗口、把他剪贴板里原来的东西放回去。不要绕开 wx 自己去点微信窗口。
+   **只是读消息用 `wxr`**（读数据库，完全不动前台），不要用 `wx read`。
 
 ## 加好友的规矩（必须遵守）
 1. **一次只加一个，加之前先给用户确认**：把「要加谁（微信号/手机号）」「验证语」「备注」给用户看，同意了才真发。

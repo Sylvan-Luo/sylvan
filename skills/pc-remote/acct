@@ -1,0 +1,116 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""acct — 平台账号占用锁：同一个平台账号（闲鱼、BOSS、猎聘、小红书、北大邮箱……）同一时间只让一个员工“动手”
+
+  acct use 平台 [分钟=30] [--note 在做什么]   开始在这个账号上做写操作前占用（发消息、投递、发布商品、改资料、发帖…）。
+                                            别人占着就失败（退出码 1），告诉你是谁、在做什么、什么时候到期——等一等或 boss peer 商量
+  acct done [平台]                          做完释放（不写平台 = 释放本会话占的所有账号）
+  acct ls                                   现在谁占着哪些账号
+  acct check 平台                           本会话能不能动这个账号（退出码 0=能），给脚本用
+
+只读（看页面、查消息、搜索）不用占。平台名随便写，自动归一：闲鱼/goofish/xianyu → 闲鱼，boss/zhipin/BOSS直聘 → BOSS，
+liepin → 猎聘，xhs/xiaohongshu → 小红书，163/北大邮箱/pku-mail → 北大邮箱。同一网站不同账号写成「小红书-新号」这样。
+占用到期自动失效（默认 30 分钟，长活用 acct use 平台 120 或中途再 use 一次续期）。会话 = $PCWEB_SESSION 或 Claude 会话 id 前 8 位。
+登记在 mini 的 ~/.local/state/acct/claims.json。
+"""
+import sys, os, json, time, fcntl
+
+os.environ['TZ'] = 'Asia/Shanghai'; time.tzset()
+HOME = os.path.expanduser('~')
+DIR = os.path.join(HOME, '.local', 'state', 'acct')
+DB = os.path.join(DIR, 'claims.json')
+SESS = (os.environ.get('PCWEB_SESSION') or os.environ.get('CLAUDE_CODE_SESSION_ID', '')[:8] or 'pid%d' % os.getppid())
+ALIAS = {'闲鱼': ['闲鱼', 'goofish', 'xianyu', '咸鱼'], 'BOSS': ['boss', 'zhipin', 'boss直聘', '直聘'], '猎聘': ['猎聘', 'liepin'],
+         '小红书': ['小红书', 'xhs', 'xiaohongshu', '小红薯'], '北大邮箱': ['北大邮箱', 'pku-mail', 'pkumail', '163', '邮箱', 'mail'],
+         '智联': ['智联', 'zhaopin'], '前程无忧': ['前程无忧', '51job'], '电鸭': ['电鸭', 'eleduck'], '程序员客栈': ['程序员客栈', 'proginn'],
+         'Freelancer': ['freelancer'], 'GitHub': ['github'], 'arXiv': ['arxiv'], '微信': ['微信', 'wechat', 'weixin', 'wx']}
+
+
+def norm(p):
+    base, _, suffix = p.partition('-')
+    k = base.strip().lower()
+    for name, al in ALIAS.items():
+        if k in [x.lower() for x in al]:
+            return name + ('-' + suffix if suffix else '')
+    return p.strip()
+
+
+def whoami():
+    """本会话在会话台里的名字（custom-title），给别人看“谁占着”用。"""
+    import glob, subprocess
+    sid = os.environ.get('CLAUDE_CODE_SESSION_ID', '')
+    if not sid:
+        return ''
+    for f in glob.glob(os.path.join(HOME, '.claude', 'projects', '*', sid + '.jsonl')):
+        try:
+            out = subprocess.run(['/usr/bin/grep', '-o', '"customTitle":"[^"]*"', f], capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
+            if out:
+                return json.loads('{' + out[-1] + '}')['customTitle']
+        except Exception:
+            pass
+    return ''
+
+
+def opendb():
+    os.makedirs(DIR, exist_ok=True)
+    fp = open(DB, 'a+', encoding='utf-8'); fcntl.flock(fp, fcntl.LOCK_EX); fp.seek(0)
+    try:
+        d = json.load(fp)
+    except Exception:
+        d = []
+    return fp, [c for c in d if c.get('until', 0) > time.time()]
+
+
+def save(fp, d):
+    fp.seek(0); fp.truncate(); json.dump(d, fp, ensure_ascii=False, indent=1); fp.flush()
+
+
+def fmt(c):
+    return '%s：「%s」在用%s，%s 起，%d 分钟后到期' % (c['acct'], c.get('who') or '会话 ' + c['sess'], '（%s）' % c['note'] if c.get('note') else '',
+                                              time.strftime('%H:%M', time.localtime(c['since'])), max(0, (c['until'] - time.time()) / 60))
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else 'ls'
+    if cmd in ('-h', '--help', 'help'):
+        print(__doc__); return 0
+    note = ''
+    if '--note' in a:
+        i = a.index('--note'); note = ' '.join(a[i + 1:i + 2]); a = a[:i] + a[i + 2:]
+    fp, d = opendb()
+    if cmd == 'ls':
+        save(fp, d)
+        print('平台账号占用：' + ('无' if not d else ''))
+        for c in d:
+            print('  · ' + fmt(c) + ('  ← 本会话' if c['sess'] == SESS else ''))
+        return 0
+    if cmd in ('use', 'check'):
+        if len(a) < 2:
+            print(__doc__); return 2
+        p = norm(a[1])
+        other = [c for c in d if c['acct'] == p and c['sess'] != SESS]
+        if other:
+            print('这个账号正被别的员工占用，先别动手：' + fmt(other[0]), file=sys.stderr if cmd == 'check' else sys.stdout)
+            if cmd == 'use':
+                print('等它到期或对方 acct done（acct ls 看）；急的话 boss peer 跟对方商量。')
+            return 1
+        if cmd == 'check':
+            return 0
+        mins = float(a[2]) if len(a) > 2 else 30
+        old = [c for c in d if c['acct'] == p and c['sess'] == SESS]
+        d = [c for c in d if not (c['acct'] == p and c['sess'] == SESS)]
+        d.append({'acct': p, 'sess': SESS, 'who': whoami(), 'since': old[0]['since'] if old else time.time(), 'until': time.time() + mins * 60,
+                  'note': note or (old[0].get('note', '') if old else '')})
+        save(fp, d)
+        print('已占用「%s」%d 分钟（会话 %s）。做完记得 acct done %s' % (p, mins, SESS, p))
+        return 0
+    if cmd == 'done':
+        p = norm(a[1]) if len(a) > 1 else ''
+        keep = [c for c in d if not (c['sess'] == SESS and (not p or c['acct'] == p))]
+        save(fp, keep); print('已释放 %d 个账号占用' % (len(d) - len(keep))); return 0
+    print(__doc__); return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -9,13 +9,15 @@
 #   pcctl key '^l'                  SendKeys 语法：^=Ctrl %=Alt +=Shift {ENTER} {TAB} {ESC}
 #   pcctl lock [秒=300] / pcctl unlock   连续多步操作（截图→点击→输入）前先占住鼠标键盘，做完释放（释放时把焦点还给老板）
 #   pcctl held                      本会话是否正占着鼠标键盘（退出码 0=是），给 wx 等工具用
-#   pcctl guard [status|log|off|on]  笔记本上的前台守护（专用 Chrome 不许抢前台/挡窗口；到期还焦点）
+#   pcctl guard [status|log|focus [N]|off|on]  笔记本上的前台守护（专用 Chrome 不许抢前台/挡窗口；到期还焦点；focus=每次前台切换记录）
 # 多会话排队（2026-12-06）：鼠标键盘只有一套，同一时间只让一个会话用。每条命令自动排队；
 #   连贯的多步操作要先 pcctl lock，否则中间可能被别的会话插进来。锁超时自动失效，不会永久卡住。
-# 不打扰老板（2026-12-07）：一段前台操作开始前，等老板键鼠停手 PCCTL_IDLE（默认 3）秒（最多等 PCCTL_IDLE_MAX=90 秒），
-#   记下他当时的前台窗口；unlock 时（或单条命令做完 PCCTL_LEASE=15 秒后由守护进程）把焦点还回去。
+# 不打扰老板（2026-12-07）：前台操作前先等老板键鼠停手 PCCTL_IDLE（默认 20）秒，最多等 PCCTL_IDLE_MAX（默认 600）秒；
+#   等不到：默认这次不动手、退出码非 0（lock 是 75，提示里有“老板一直在用电脑”），PCCTL_IDLE_TIMEOUT=go 则照常做。
+#   一段操作中途（lock 期间）老板在我们上一步之后又动了键鼠，下一步也先等他停手。
+#   记下他当时的前台窗口；unlock 时（或单条命令做完 PCCTL_LEASE=15 秒后由守护进程）把焦点还回去；unlock --keep 不还（pcweb front 用）。
 #   单条命令做完锁再保留 15 秒给同一会话接着用（别的会话最多多等 15 秒）。shot 只读，不排队、不等。
-set -e
+set -e; setopt pipefail
 SRC=${0:A:h}
 HOST=${PCCTL_HOST:-mac}
 OUT=${PCCTL_DIR:-$HOME/.cache/pcctl}; mkdir -p "$OUT"
@@ -62,7 +64,7 @@ fg_sync(){ local src=$SRC/win mark=$OUT/fg-pushed.sha h st
 }
 held_by_me(){ local o exp; [ -f "$LK" ] && read -r o exp < "$LK" && [ "$o" = "$SESS" ] && [ "$(date +%s)" -lt "${exp:-0}" ]; }
 PRE=$(cat <<'PS'
-. "$env:LOCALAPPDATA\ClaudeHubFg\fglib.ps1"; try{ EnsureGuard }catch{}
+. "$env:LOCALAPPDATA\ClaudeHubFg\fglib.ps1"; try{ EnsureGuard }catch{}; FgLoad
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 Add-Type 'using System;using System.Runtime.InteropServices;public class W{[DllImport("user32.dll")]public static extern bool SetProcessDPIAware();[DllImport("user32.dll")]public static extern bool SetCursorPos(int x,int y);[DllImport("user32.dll")]public static extern void mouse_event(uint f,int x,int y,int d,UIntPtr e);}'
 [W]::SetProcessDPIAware()|Out-Null
@@ -72,15 +74,23 @@ PS
 run(){ tsx sh $HOST "$PRE
 ${PCCTL_IDLE:+\$env:PCCTL_IDLE='$PCCTL_IDLE'}
 ${PCCTL_IDLE_MAX:+\$env:PCCTL_IDLE_MAX='$PCCTL_IDLE_MAX'}
+${PCCTL_IDLE_TIMEOUT:+\$env:PCCTL_IDLE_TIMEOUT='$PCCTL_IDLE_TIMEOUT'}
 $1" }
 cmd=$1; shift || true
 fg_sync
 case $cmd in
-  lock)   lock_get "${1:-300}"; run "FgBegin '$SESS' ${1:-300}" | tr -d '\r'; echo "已占用鼠标键盘 ${1:-300} 秒（会话 $SESS），做完记得 pcctl unlock"; exit 0 ;;
-  unlock) held_by_me && run "FgEnd '$SESS'" | tr -d '\r'; lock_rel; echo "已释放鼠标键盘"; exit 0 ;;
+  _sync)  exit 0 ;;
+  lock)   N=${1:-300}; lock_get $(( N + ${PCCTL_IDLE_MAX:-600} + 60 ))   # 等老板停手期间也占着，别人别插进来
+          if ! run "FgBegin '$SESS' $N" | tr -d '\r'; then lock_rel; echo "老板一直在用电脑，没有占用（这次不动手，过一会儿再试）" >&2; exit 75; fi
+          mkdir "$LK.d" 2>/dev/null && { echo "$SESS $(( $(date +%s) + N ))" > "$LK"; rmdir "$LK.d"; }
+          echo "已占用鼠标键盘 $N 秒（会话 $SESS），做完记得 pcctl unlock"; exit 0 ;;
+  unlock) if held_by_me; then if [ "$1" = --keep ]; then run "FgDrop '$SESS'" >/dev/null; else run "FgEnd '$SESS'" | tr -d '\r'; fi; fi
+          lock_rel; echo "已释放鼠标键盘"; exit 0 ;;
+  mark)   run "FgMark" >/dev/null; exit 0 ;;   # 别的工具（wx）自己注入完键鼠后记一下，免得下一步把它当成老板在动
   held)   held_by_me; exit $? ;;
   guard)  case ${1:-status} in
             log) run 'Get-Content "$FGD\guard.log" -Tail 30 -Encoding UTF8' ;;
+            focus) run 'Get-Content "$FGD\focus.log" -Tail '"${2:-40}"' -Encoding UTF8' ;;   # 每次前台切换的记录（找谁打断了老板）
             off) run 'New-Item -ItemType File -Force "$FGD\guard.off"|Out-Null; "前台守护已暂停（pcctl guard on 恢复）"' ;;
             on)  run 'Remove-Item "$FGD\guard.off" -ErrorAction SilentlyContinue; "前台守护已恢复"' ;;
             *)   run '$hb="$FGD\guard.hb"; $ok=(Test-Path $hb) -and ((Get-Date)-(Get-Item $hb).LastWriteTime).TotalSeconds -lt 20; "前台守护："+$(if($ok){"运行中 pid "+(Get-Content $hb)}else{"没在运行"})+$(if(Test-Path "$FGD\guard.off"){"（已暂停）"}); $e=FgRead; if($e){"前台操作中：会话 $($e.sess)，"+[math]::Max(0,$e.until-(FgNow))+" 秒后到期，老板原来的窗口「$(FgDesc $e.prev)」"}else{"现在没有员工在做前台操作"}; "老板最近一次键鼠输入：$([math]::Round([Fg]::Idle(),1)) 秒前"' ;;
@@ -89,23 +99,23 @@ esac
 # shot 只读：不排队、不等老板停手
 if [ "$cmd" != shot ]; then
   # 单条命令：自己没占着就临时排队占用；做完锁再留 PCCTL_LEASE 秒给本会话（期间焦点不还，接着的命令不会被插队），到期由守护进程还焦点
-  if held_by_me; then FGB="FgBegin '$SESS' 60"; FGE=""; else lock_get 120; trap 'lock_lease' EXIT; FGB="FgBegin '$SESS' 120"; FGE="FgLease '$SESS' ${PCCTL_LEASE:-15}"; fi
+  if held_by_me; then FGB="FgBegin '$SESS' 60"; FGE="FgMark"; else lock_get $(( ${PCCTL_IDLE_MAX:-600} + 120 )); trap 'lock_lease' EXIT; FGB="FgBegin '$SESS' 120"; FGE="FgMark; FgLease '$SESS' ${PCCTL_LEASE:-15}"; fi
   run(){ tsx sh $HOST "$PRE
 ${PCCTL_IDLE:+\$env:PCCTL_IDLE='$PCCTL_IDLE'}
 ${PCCTL_IDLE_MAX:+\$env:PCCTL_IDLE_MAX='$PCCTL_IDLE_MAX'}
+${PCCTL_IDLE_TIMEOUT:+\$env:PCCTL_IDLE_TIMEOUT='$PCCTL_IDLE_TIMEOUT'}
 $FGB
 $1
 $FGE" }
 fi
 case $cmd in
-  shot)
-    W=${1:-1280}
-    run '$b=[System.Windows.Forms.SystemInformation]::VirtualScreen;$m=New-Object System.Drawing.Bitmap $b.Width,$b.Height;$g=[System.Drawing.Graphics]::FromImage($m);$g.CopyFromScreen($b.Left,$b.Top,0,0,$m.Size);$p="$env:TEMP\pcctl_shot.png";$m.Save($p,[System.Drawing.Imaging.ImageFormat]::Png);"$($b.Width)x$($b.Height)|$p"' | tr -d '\r' | tail -1 >"$OUT/size.txt"
-    rm -f "$OUT"/pcctl_shot*.png(N)   # tsx pull 遇到同名会改名成 -2，不先删就会一直用旧图
-    tsx pull $HOST "$(cut -d'|' -f2 <"$OUT/size.txt")" -d "$OUT" >/dev/null
-    F="$OUT/shot_$(date +%H%M%S).png"
-    sips -Z $W "$OUT/pcctl_shot.png" --out "$F" >/dev/null
-    SZ=$(cut -d'|' -f1 <"$OUT/size.txt"); OW=${SZ%x*}
+  shot)   # 文件名带会话和进程号：几个会话同时截图不会互相覆盖
+    W=${1:-1280}; T=$OUT/tmp_${SESS}_$$; mkdir -p "$T"; trap 'rm -rf "$T"' EXIT
+    run '$b=[System.Windows.Forms.SystemInformation]::VirtualScreen;$m=New-Object System.Drawing.Bitmap $b.Width,$b.Height;$g=[System.Drawing.Graphics]::FromImage($m);$g.CopyFromScreen($b.Left,$b.Top,0,0,$m.Size);$p="$env:TEMP\pcctl_shot_'"${SESS}_$$"'.png";$m.Save($p,[System.Drawing.Imaging.ImageFormat]::Png);"$($b.Width)x$($b.Height)|$p"' | tr -d '\r' | tail -1 >"$T/size.txt"
+    RP=$(cut -d'|' -f2 <"$T/size.txt"); tsx pull $HOST "$RP" -d "$T" >/dev/null; tsx sh $HOST "Remove-Item '$RP' -ErrorAction SilentlyContinue" >/dev/null 2>&1 &!
+    F="$OUT/shot_$(date +%H%M%S)_${SESS}_$$.png"
+    sips -Z $W "$T"/pcctl_shot_*.png(N[1]) --out "$F" >/dev/null
+    SZ=$(cut -d'|' -f1 <"$T/size.txt"); OW=${SZ%x*}
     echo "$F  原始=$SZ  缩放=$(echo "scale=4;$OW/$W"|bc)（截图坐标×此值=原始坐标）" ;;
   move)   run "[W]::SetCursorPos($1,$2)|Out-Null" ;;
   click)  run "[W]::SetCursorPos($1,$2)|Out-Null;Clk 2 4" ;;
@@ -113,7 +123,10 @@ case $cmd in
   rclick) run "[W]::SetCursorPos($1,$2)|Out-Null;Clk 8 16" ;;
   scroll) run "[W]::mouse_event(0x800,0,0,$(( $1 * 120 )),[UIntPtr]::Zero)" ;;
   type)   B64=$(printf '%s' "$1" | base64)
-          run "[System.Windows.Forms.Clipboard]::SetText([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$B64')));[System.Windows.Forms.SendKeys]::SendWait('^v')" ;;
+          # 先存下老板剪贴板里原来的文字/图片，粘贴完放回去
+          run "\$C=[System.Windows.Forms.Clipboard]; \$o=\$null; try{ if(\$C::ContainsText()){\$o=@('t',\$C::GetText())} elseif(\$C::ContainsImage()){\$o=@('i',\$C::GetImage())} elseif(\$C::ContainsFileDropList()){\$o=@('f',\$C::GetFileDropList())} }catch{}
+\$C::SetText([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$B64')));[System.Windows.Forms.SendKeys]::SendWait('^v'); Start-Sleep -m 300
+try{ if(\$o){ switch(\$o[0]){ 't'{\$C::SetText(\$o[1])} 'i'{\$C::SetImage(\$o[1])} 'f'{\$C::SetFileDropList(\$o[1])} } } }catch{}" ;;
   key)    run "[System.Windows.Forms.SendKeys]::SendWait('${1//\'/\'\'}')" ;;
   *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

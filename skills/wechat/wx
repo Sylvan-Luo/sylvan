@@ -85,6 +85,37 @@ def agent(*args, timeout=120):
     return json.loads(line[-1])
 
 
+class fg_lock:
+    """微信发送/读取要把微信放到前台、动真实鼠标键盘：和 pcctl 共用同一把锁排队（别的员工在用就等），
+    开始前等老板停手、记下他的前台窗口，做完把焦点还回去（见 pc-remote 技能）。本会话已经 pcctl lock 了就不重复加。"""
+    def __init__(self, sec=180):
+        self.sec = sec; self.mine = False
+        self.pc = shutil.which('pcctl') or os.path.join(HOME, '.local', 'bin', 'pcctl')
+
+    def __enter__(self):
+        if not os.path.exists(self.pc):
+            return self
+        try:
+            self.mine = subprocess.run([self.pc, 'held'], capture_output=True, timeout=30).returncode != 0
+            # 不管是不是已经占着，都 lock 一次：新开始时等老板停手；已占着时检查老板在上一步之后有没有又动键鼠
+            r = subprocess.run([self.pc, 'lock', str(self.sec)], stdout=subprocess.DEVNULL, timeout=self.sec + 900)
+        except Exception as e:
+            print('（排队锁没拿到，照常继续：%s）' % e, file=sys.stderr)
+            return self
+        if r.returncode == 75:
+            raise SystemExit('老板一直在用电脑（等了 10 分钟他都没停手），这次没有动微信，过一会儿再试')
+        return self
+
+    def __exit__(self, *a):
+        try:
+            if self.mine:
+                subprocess.run([self.pc, 'unlock'], stdout=subprocess.DEVNULL, timeout=120)
+            else:
+                subprocess.run([self.pc, 'mark'], stdout=subprocess.DEVNULL, timeout=120)   # 我们刚注入过键鼠
+        except Exception:
+            pass
+
+
 def sendfile(name, path, dry=False):
     """给私聊好友发送一个文件。path 是 mini 上的本地文件，先推到笔记本再发（群聊会被 open_chat 拒绝）。"""
     ensure_code()
@@ -343,23 +374,27 @@ def main():
         if len(a) < 3:
             raise SystemExit('用法：wx send 名字 内容 [--dry]')
         args = [x for x in a[1:] if x != '--dry']
-        r = agent('send', b64(args[0]), b64(' '.join(args[1:]) if len(args) > 2 else args[1]), *(['--dry'] if '--dry' in a else []), timeout=90)
+        with fg_lock():
+            r = agent('send', b64(args[0]), b64(' '.join(args[1:]) if len(args) > 2 else args[1]), *(['--dry'] if '--dry' in a else []), timeout=90)
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'sendfile':
         args = [x for x in a[1:] if x != '--dry']
         if len(args) < 2:
             raise SystemExit('用法：wx sendfile 名字 文件路径 [--dry]（文件是 mini 上的本地路径）')
-        r = sendfile(args[0], os.path.expanduser(' '.join(args[1:])), dry='--dry' in a)
+        with fg_lock():
+            r = sendfile(args[0], os.path.expanduser(' '.join(args[1:])), dry='--dry' in a)
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'addfriend':
         args = [x for x in a[1:] if not x.startswith('--')]
         if len(args) < 2:
             raise SystemExit('用法：wx addfriend 微信号/手机号 验证语 [备注] [--dry]（加好友前务必先给用户确认）')
         extra = [b64(args[2])] if len(args) > 2 else []
-        r = agent('addfriend', b64(args[0]), b64(args[1]), *extra, *(['--dry'] if '--dry' in a else []), timeout=120)
+        with fg_lock(240):
+            r = agent('addfriend', b64(args[0]), b64(args[1]), *extra, *(['--dry'] if '--dry' in a else []), timeout=120)
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'read':
-        r = agent('read', b64(a[1]), timeout=90)
+        with fg_lock():
+            r = agent('read', b64(a[1]), timeout=90)
         if not r.get('ok'):
             print(r.get('msg')); return
         print('【%s】' % r['chat'])
@@ -378,7 +413,8 @@ def main():
         rc, out, err = wsh(ps)
         print(out.strip(), err.strip())
     elif c in ('show', 'hide'):
-        print(json.dumps(agent(c, timeout=60), ensure_ascii=False))
+        with fg_lock(90):
+            print(json.dumps(agent(c, timeout=60), ensure_ascii=False))
     elif c == 'selftest':
         e = {'ts': time.time(), 'name': '测试', 'preview': '这是一条测试提醒（wx selftest），不是真的微信消息', 'count': 1, 'test': True}
         os.makedirs(DATA, exist_ok=True)

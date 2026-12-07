@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""gpulock — gpu 台式机（GTX 1050 Ti 4 GB）占用登记：同一时间只让一个员工跑占显存的长任务
+
+  gpulock status                         谁占着、到什么时候；台式机在线时顺带看 nvidia-smi 显存和进程
+  gpulock claim 任务名 [小时=6] [--mem MB] [--note 说明] [--share]
+                                         开跑训练/推理前先登记。别人占着就失败（退出码 1）并告诉你是谁、到什么时候；
+                                         --share：小任务想和别人同时跑（--mem 估计显存，加起来不超过 3500 MB 才放行）
+  gpulock extend 任务名 [小时=6]          延长自己的占用
+  gpulock release [任务名]               跑完/放弃了就释放（不写任务名 = 释放本会话所有的）
+  gpulock check                          本会话能不能用 gpu（退出码 0=能），给脚本用
+
+登记表在 mini 的 ~/.local/state/gpulock/claims.json（所有员工共用）；到期自动失效。会话 = $PCWEB_SESSION 或 Claude 会话 id 前 8 位。
+工作目录约定：台式机上每个项目/员工用自己的目录（E:\\qr_tail_risk、D:\\mmhw 这类），不在别人的目录里写。
+"""
+import sys, os, json, time, fcntl, subprocess
+
+os.environ['TZ'] = 'Asia/Shanghai'; time.tzset()   # 按北京时间显示
+HOME = os.path.expanduser('~')
+DIR = os.path.join(HOME, '.local', 'state', 'gpulock')
+DB = os.path.join(DIR, 'claims.json')
+TOTAL_MB = 3500   # 4 GB 卡留点余量
+SESS = (os.environ.get('PCWEB_SESSION') or os.environ.get('CLAUDE_CODE_SESSION_ID', '')[:8] or 'pid%d' % os.getppid())
+
+
+def load(fp):
+    fp.seek(0)
+    try:
+        d = json.load(fp)
+    except Exception:
+        d = []
+    now = time.time()
+    return [c for c in d if c.get('until', 0) > now]
+
+
+def save(fp, d):
+    fp.seek(0); fp.truncate(); json.dump(d, fp, ensure_ascii=False, indent=1); fp.flush()
+
+
+def whoami():
+    """本会话在会话台里的名字（custom-title），给别人看“谁占着”用。"""
+    import glob, subprocess
+    sid = os.environ.get('CLAUDE_CODE_SESSION_ID', '')
+    if not sid:
+        return ''
+    for f in glob.glob(os.path.join(HOME, '.claude', 'projects', '*', sid + '.jsonl')):
+        try:
+            out = subprocess.run(['/usr/bin/grep', '-o', '"customTitle":"[^"]*"', f], capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
+            if out:
+                return json.loads('{' + out[-1] + '}')['customTitle']
+        except Exception:
+            pass
+    return ''
+
+
+def opendb():
+    os.makedirs(DIR, exist_ok=True)
+    fp = open(DB, 'a+', encoding='utf-8')
+    fcntl.flock(fp, fcntl.LOCK_EX)
+    return fp
+
+
+def fmt(c):
+    left = (c['until'] - time.time()) / 3600
+    return '「%s」%s，%s 起，还剩 %.1f 小时%s%s%s' % (
+        c['name'], c.get('who') or '会话 ' + c['sess'], time.strftime('%m-%d %H:%M', time.localtime(c['since'])), left,
+        '，约 %d MB' % c['mem'] if c.get('mem') else '', '，可共享' if c.get('share') else '',
+        '（%s）' % c['note'] if c.get('note') else '')
+
+
+def smi():
+    try:
+        r = subprocess.run([os.path.join(HOME, '.local', 'bin', 'gpups'),
+                            'nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader; '
+                            'nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader'],
+                           capture_output=True, text=True, timeout=40)
+        return r.stdout.strip() or ('台式机连不上：' + (r.stderr.strip().splitlines() or ['?'])[-1])
+    except Exception as e:
+        return '台式机连不上（%s）' % e
+
+
+def opts(args):
+    o = {'hours': 6.0, 'mem': 0, 'note': '', 'share': False}; pos = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == '--mem': o['mem'] = int(args[i + 1]); i += 2; continue
+        if a == '--note': o['note'] = args[i + 1]; i += 2; continue
+        if a == '--share': o['share'] = True; i += 1; continue
+        pos.append(a); i += 1
+    if len(pos) > 1:
+        o['hours'] = float(pos[1])
+    return (pos[0] if pos else ''), o
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else 'status'
+    if cmd in ('-h', '--help', 'help'):
+        print(__doc__); return 0
+    fp = opendb(); d = load(fp)
+    if cmd == 'status':
+        save(fp, d)
+        print('gpu 占用登记：' + ('无' if not d else ''))
+        for c in d:
+            print('  · ' + fmt(c) + ('  ← 本会话' if c['sess'] == SESS else ''))
+        if '--fast' not in a:
+            print('台式机实况：\n  ' + smi().replace('\n', '\n  '))
+        return 0
+    if cmd == 'check':
+        others = [c for c in d if c['sess'] != SESS and not c.get('share')]
+        for c in others:
+            print('gpu 正被占用：' + fmt(c), file=sys.stderr)
+        return 1 if others else 0
+    if cmd == 'claim':
+        name, o = opts(a[1:])
+        if not name:
+            print('用法：gpulock claim 任务名 [小时] [--mem MB] [--note 说明] [--share]'); return 2
+        others = [c for c in d if c['sess'] != SESS]
+        if others:
+            ok = o['share'] and all(c.get('share') for c in others) and o['mem'] and all(c.get('mem') for c in others) \
+                 and o['mem'] + sum(c['mem'] for c in others) <= TOTAL_MB
+            if not ok:
+                print('gpu 已被占用，先别跑：')
+                for c in others:
+                    print('  · ' + fmt(c))
+                print('等对方释放（gpulock status 看），或请对方 boss peer 商量；两边都是小任务可都用 --share --mem 估计显存。')
+                return 1
+        d = [c for c in d if not (c['sess'] == SESS and c['name'] == name)]
+        d.append({'name': name, 'sess': SESS, 'who': whoami(), 'since': time.time(), 'until': time.time() + o['hours'] * 3600,
+                  'mem': o['mem'], 'note': o['note'], 'share': o['share']})
+        save(fp, d)
+        print('已登记 gpu 占用：' + fmt(d[-1]) + '。跑完记得 gpulock release ' + name)
+        return 0
+    if cmd == 'extend':
+        name, o = opts(a[1:])
+        n = 0
+        for c in d:
+            if c['sess'] == SESS and (not name or c['name'] == name):
+                c['until'] = time.time() + o['hours'] * 3600; n += 1
+        save(fp, d); print('延长了 %d 项' % n); return 0 if n else 1
+    if cmd == 'release':
+        name = a[1] if len(a) > 1 else ''
+        keep = [c for c in d if not (c['sess'] == SESS and (not name or c['name'] == name))]
+        save(fp, keep); print('已释放 %d 项 gpu 占用' % (len(d) - len(keep))); return 0
+    print(__doc__); return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

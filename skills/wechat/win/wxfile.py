@@ -12,6 +12,7 @@ import win32clipboard, win32con, win32gui
 
 
 def set_clipboard_files(paths):
+    L.save_clip()       # 先存下老板原来的剪贴板，发完 restore_fg 放回去
     files = ''.join(os.path.normpath(p) + '\0' for p in paths) + '\0'
     data = struct.pack('<IiiII', 20, 0, 0, 0, 1) + files.encode('utf-16-le')
     for _ in range(5):

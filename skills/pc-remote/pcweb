@@ -26,7 +26,9 @@
 # 多会话隔离（2026-12-06）：每个会话有自己的窗口和“当前标签”，互不干扰。
 #   会话 = $PCWEB_SESSION，没设就用 Claude 会话 id 的前 8 位；第一次用到浏览器时自动新开一个属于本会话的窗口。
 #   不指定标签时只会用本会话自己的标签，绝不会拿别人的；new 也是新开本会话的窗口。
-#   PCWEB_ID=标签ID前缀 / PCWEB_TAB=序号 仍可显式指定（指定别人的标签时自己负责）。
+#   PCWEB_ID=标签ID前缀 / PCWEB_TAB=序号 仍可显式指定；但别的会话 30 分钟内用过的标签不让动（text/shot 只提醒），确需接管加 PCWEB_FORCE=1。
+#   前台（2026-12-07）：新窗口在后台开（background），笔记本上的前台守护把专用 Chrome 新窗口/弹窗压到底层、不许它自己抢前台；
+#   pcweb front 会等老板停手再真正调到前台，并让守护 10 分钟内不把它压回去。
 #   PCWEB_PROFILE=N：用第 N 套专用 Chrome（端口 9222+N、%LOCALAPPDATA%\ClaudeChromeN），同一网站登录另一个账号时用；先 PCWEB_PROFILE=N pcweb start
 set -e
 HOST=${PCCTL_HOST:-mac}; OUT=${PCCTL_DIR:-$HOME/.cache/pcctl}; mkdir -p "$OUT"
@@ -73,7 +75,7 @@ function Cap{ $max=[int]$(if($env:PCWEB_MAX){$env:PCWEB_MAX}else{3}); $live=@(Ta
   $mine=@(Own|?{ ($live -contains $_) -and ($pins -notcontains $_) }); $n=$mine.Count-$max; if($n -le 0){return}
   $old=@($mine|?{$_ -ne $cur}|select -First $n); CloseIds $old "本会话超过 $max 个标签，关最旧的" | %{ [Console]::Error.WriteLine($_) } }
 function Pre{ try{ Touch; Attrib; AutoGc | %{ [Console]::Error.WriteLine('[收纳] '+$_) } }catch{} }
-function TabArg($q){ $t=@(Tabs); if(-not $q){ return (Pick -NoCreate) }; $m= if($q -match '^\d+$'){ $t[[int]$q] } else { $t|?{$_.id -like ($q+'*')}|select -First 1 }; if(-not $m){ throw ('没有这个标签: '+$q) }; $m }
+function TabArg($q){ $t=@(Tabs); if(-not $q){ return (Pick -NoCreate) }; $m= if($q -match '^\d{1,3}$'){ $t[[int]$q] } else { $t|?{$_.id -like ($q+'*')}|select -First 1 }; if(-not $m){ throw ('没有这个标签: '+$q) }; $m }
 function CdpUrl($wsurl,$method,$params){
   $ws=New-Object System.Net.WebSockets.ClientWebSocket; $ws.Options.KeepAliveInterval=[TimeSpan]::Zero
   $ws.ConnectAsync([Uri]$wsurl,[Threading.CancellationToken]::None).Wait()
@@ -88,11 +90,15 @@ function CdpUrl($wsurl,$method,$params){
 function Cdp($tab,$method,$params){ CdpUrl $tab.webSocketDebuggerUrl $method $params }
 # 新开一个属于本会话的窗口（不是在别人的窗口里加标签）
 function NewWin($u){ $bw=((Invoke-WebRequest -UseBasicParsing http://127.0.0.1:9222/json/version).Content|ConvertFrom-Json).webSocketDebuggerUrl
-  $r=CdpUrl $bw 'Target.createTarget' @{url=$u;newWindow=$true}; $id=$r.result.targetId; if(-not $id){ throw ('开新窗口失败: '+($r|ConvertTo-Json -Compress)) }
+  $r=CdpUrl $bw 'Target.createTarget' @{url=$u;newWindow=$true;background=$true}; $id=$r.result.targetId; if(-not $id){ throw ('开新窗口失败: '+($r|ConvertTo-Json -Compress)) }
   for($i=0;$i -lt 20;$i++){ $m=Tabs|?{$_.id -eq $id}; if($m){ SetCur $id; return $m }; Start-Sleep -m 150 }; throw '新窗口没出现' }
+# 显式指定（PCWEB_ID / PCWEB_TAB）别的会话正在用的标签（30 分钟内碰过）：不让动，免得互相抢页面；只读的 text/shot 只提醒。确需接管：PCWEB_FORCE=1
+function Guarded($m){ if(-not $m){return $m}; $o=Owner $m.id; if($o -and $o -ne (KK) -and -not $env:PCWEB_FORCE){ $h=IdleH $o
+    if($h -lt 0.5){ $msg="标签 {$($m.id.Substring(0,8))}「$($m.title)」正被会话 $o 使用（$([int]($h*60)) 分钟前还在用）"
+      if($env:PCWEB_RO){ [Console]::Error.WriteLine("提醒：$msg，只读不影响它") } else { throw "$msg，不能直接操作。要用同一网站请 pcweb new 同网址（登录状态共享）；确需接管加 PCWEB_FORCE=1" } } }; $m }
 function Pick([switch]$NoCreate){ $t=@(Tabs)
-  if($env:PCWEB_ID){$m=$t|?{$_.id -like ($env:PCWEB_ID+"*")}|select -First 1; if($m){return $m}; throw "没有 ID 为 $($env:PCWEB_ID) 的标签"}
-  if($env:PCWEB_TAB){return $t[[int]$env:PCWEB_TAB]}
+  if($env:PCWEB_ID){$m=$t|?{$_.id -like ($env:PCWEB_ID+"*")}|select -First 1; if($m){return (Guarded $m)}; throw "没有 ID 为 $($env:PCWEB_ID) 的标签"}
+  if($env:PCWEB_TAB){return (Guarded $t[[int]$env:PCWEB_TAB])}
   $f="$SD\$(KK).cur"; if(Test-Path $f){$id=Get-Content $f; $m=$t|?{$_.id -eq $id}; if($m){return $m}}
   foreach($id in @(Own)){ $m=$t|?{$_.id -eq $id}|select -First 1; if($m){ SetCur $m.id; return $m } }
   if($NoCreate){ throw '本会话还没有打开过网页（先 pcweb open URL）' }
@@ -106,12 +112,16 @@ run(){ mkdir -p "$OUT/sess"; : > "$OUT/sess/$SESS"
   if [[ -n $PCWEB_PROFILE ]]; then  # 第二套专用 Chrome：端口 9222+N、配置目录 ClaudeChromeN（各自登录不同账号）
     C=${C//9222/$((9222+PCWEB_PROFILE))}; C=${C//ClaudeChrome/ClaudeChrome$PCWEB_PROFILE}
     A=${A//9222/$((9222+PCWEB_PROFILE))}; A=${A//ClaudeChrome/ClaudeChrome$PCWEB_PROFILE}; fi
-  tsx sh $HOST "$C
+  pcctl _sync 2>/dev/null || true   # 笔记本上的前台工具（fglib/guard）有更新就推过去
+  tsx sh $HOST ". \"\$env:LOCALAPPDATA\\ClaudeHubFg\\fglib.ps1\"; try{ EnsureGuard }catch{}
+$C
 \$env:PCWEB_SESSION='$SESS'
 ${PCWEB_TAB:+\$env:PCWEB_TAB='$PCWEB_TAB'}
 ${PCWEB_ID:+\$env:PCWEB_ID='$PCWEB_ID'}
 ${PCWEB_MAX:+\$env:PCWEB_MAX='$PCWEB_MAX'}
 ${PCWEB_IDLE_H:+\$env:PCWEB_IDLE_H='$PCWEB_IDLE_H'}
+${PCWEB_FORCE:+\$env:PCWEB_FORCE='1'}
+${PCWEB_RO:+\$env:PCWEB_RO='1'}
 ${NOPRE:-Pre}
 $A" }
 b64(){ printf '%s' "$1" | base64 }
@@ -124,10 +134,13 @@ case $cmd in
 try{Tabs|Out-Null;'专用 Chrome 已在运行'}catch{Start-Process \$exe -ArgumentList '--remote-debugging-port=9222','--remote-debugging-address=127.0.0.1',\"\`\"--user-data-dir=\$p\\Profile\`\"\",'--no-first-run','--no-default-browser-check','--disable-features=CalculateNativeWinOcclusion','--disable-backgrounding-occluded-windows',\$($(dec "$U")); \$ok=\$false; 1..15|%{ if(-not \$ok){ Start-Sleep 1; try{Tabs|Out-Null; \$ok=\$true}catch{} } }; if(-not \$ok){throw '启动后 9222 端口没有响应'}; '已启动专用 Chrome'}" ;;
   close) run '$t=Pick -NoCreate; $o=Owner $t.id; if($o -and $o -ne (KK) -and -not $env:PCWEB_ID -and -not $env:PCWEB_TAB){ throw "这个标签属于别的会话（$o），不关" }
 Invoke-WebRequest -UseBasicParsing ("http://127.0.0.1:9222/json/close/"+$t.id)|Out-Null; Start-Sleep -m 300; Prune; "closed "+$t.title' ;;
-  front) run '$t=Pick -NoCreate; Cdp $t "Page.bringToFront" @{} | Out-Null; "已调到前台：" + $t.title + "  " + $t.url' ;;   # 需要老板操作（登录/扫码）的页面先调到前台
+  front) # 调到前台也是前台操作：走 pcctl 同一把锁、等老板停手；做完不还焦点（就是要给老板看）
+    pcctl held 2>/dev/null && HELD=0 || HELD=1; if [ $HELD != 0 ]; then pcctl lock 60 >/dev/null || { echo "老板一直在用电脑，没有调到前台（请用 boss ask 通知他去看）"; exit 75; }; fi
+    trap '[ $HELD != 0 ] && pcctl unlock --keep >/dev/null 2>&1' EXIT
+    run '$t=Pick -NoCreate; Cdp $t "Page.bringToFront" @{} | Out-Null; $m=FgFront $t.title 600; "已调到前台：" + $t.title + "  " + $t.url + "（" + $m + "）"' ;;   # 需要老板操作（登录/扫码）的页面先调到前台
   tabs) run 'Prune; $me=KK; $i=0; $pins=@(Pins); Tabs | % { $id=$_.id; $o=Owner $id; $tag= if($o -eq $me){"★本会话"} elseif($o){"会话 $o 闲置$(IdleH $o)h"} else {"无主"}; $p=$pins|?{$_.id -eq $id}|select -First 1; $pt= if($p){" 📌保留($($p.who)$(if($p.note){": "+$p.note}))"}else{""}; "[$i] {$($id.Substring(0,8))} [$tag]$pt $($_.title)  $($_.url)"; $i++ }' ;;
   mine) run 'Prune; $me=KK; $cur=if(Test-Path "$SD\$me.cur"){Get-Content "$SD\$me.cur"}; $o=@(Own); $n=0; Tabs | ?{ $o -contains $_.id } | % { $n++; $c= if($_.id -eq $cur){"（当前）"}else{""}; "{$($_.id.Substring(0,8))}$c $($_.title)  $($_.url)" }; if(-not $n){"本会话还没有标签"}' ;;
-  adopt) run "\$q=$(dec "$1"); Prune; \$t=@(Tabs); \$m= if(\$q -match '^\d+\$'){ \$t[[int]\$q] } else { \$t|?{\$_.id -like (\$q+'*')}|select -First 1 }
+  adopt) run "\$q=$(dec "$1"); Prune; \$t=@(Tabs); \$m= if(\$q -match '^\d{1,3}\$'){ \$t[[int]\$q] } else { \$t|?{\$_.id -like (\$q+'*')}|select -First 1 }
 if(-not \$m){ throw ('没有这个标签: '+\$q) }; \$o=Owner \$m.id; if(\$o -and \$o -ne (KK)){ throw ('这个标签正被会话 '+\$o+' 使用，不能接管；可以 pcweb new 同样的网址自己开一个') }
 SetCur \$m.id; 'adopted '+\$m.title+'  '+\$m.url" ;;
   open) run "\$u=$(dec "$1"); \$t=Pick; Cdp \$t 'Page.navigate' @{url=\$u}|Out-Null; SetCur \$t.id; Start-Sleep 2; Ev 'document.title+\"  \"+location.href'" ;;
@@ -162,7 +175,7 @@ if(\$r.error){ 'CDP错误: '+\$r.error.message; exit 1 } else { 'uploaded '+(\$f
     run "\$q=$(dec "$1"); \$t=Pick; Cdp \$t 'Input.insertText' @{text=\$q}|Out-Null; 'typed'" ;;
   key)  # pcweb key Enter|ArrowDown|Tab|Backspace ...：CDP 发一个按键
     run "\$k=$(dec "$1"); \$t=Pick; \$codes=@{Enter=13;ArrowDown=40;ArrowUp=38;Tab=9;Backspace=8;Escape=27}; \$c=\$codes[\$k]; foreach(\$ty in 'rawKeyDown','keyUp'){ Cdp \$t 'Input.dispatchKeyEvent' @{type=\$ty;key=\$k;code=\$k;windowsVirtualKeyCode=\$c;nativeVirtualKeyCode=\$c}|Out-Null }; 'key '+\$k" ;;
-  text) run 'Ev "document.body.innerText.slice(0,20000)"' ;;
+  text) PCWEB_RO=1 run 'Ev "document.body.innerText.slice(0,20000)"' ;;
   clicksel)  # pcweb clicksel 'CSS选择器' '文字'：在匹配选择器的元素里找文字（忽略空白）相同的，用真实鼠标点击
     run "\$q=$(dec "$2"); \$sel=$(dec "$1"); \$t=Pick; \$js='(()=>{const n=s=>s.replace(/\\s+/g,\"\");const q=n('+(\$q|ConvertTo-Json)+');const e=[...document.querySelectorAll('+(\$sel|ConvertTo-Json)+')].filter(x=>x.innerText&&n(x.innerText)==q).pop();if(!e)return \"\";e.scrollIntoView({block:\"center\"});const r=e.getBoundingClientRect();return (r.x+r.width/2)+\",\"+(r.y+r.height/2)})()'
 \$r=Cdp \$t 'Runtime.evaluate' @{expression=\$js;returnByValue=\$true}; \$xy=\$r.result.result.value; if(-not \$xy){'没找到: '+\$q; exit 1}
@@ -181,9 +194,10 @@ foreach(\$ty in 'mouseMoved','mousePressed','mouseReleased'){ Cdp \$t 'Input.dis
 \$x,\$y=\$xy.Split(',')|%{[double]\$_}
 foreach(\$ty in 'mouseMoved','mousePressed','mouseReleased'){ Cdp \$t 'Input.dispatchMouseEvent' @{type=\$ty;x=\$x;y=\$y;button='left';clickCount=1}|Out-Null }
 'clicked '+\$xy" ;;
-  shot)
-    F="$OUT/page_$(date +%H%M%S).png"
-    run '$r=Cdp (Pick) "Page.captureScreenshot" @{format="png"}; $p="$env:TEMP\pcweb_shot.png"; [IO.File]::WriteAllBytes($p,[Convert]::FromBase64String($r.result.data)); $p' | tr -d '\r' | tail -1 > "$OUT/pw.txt"
-    tsx pull $HOST "$(cat "$OUT/pw.txt")" -d "$OUT" >/dev/null; mv "$OUT/pcweb_shot.png" "$F"; echo "$F" ;;
+  shot)   # 文件名带会话和进程号：几个会话同时截图不会互相覆盖
+    F="$OUT/page_$(date +%H%M%S)_${SESS}_$$.png"; T=$OUT/tmp_${SESS}_$$; mkdir -p "$T"; trap 'rm -rf "$T"' EXIT
+    PCWEB_RO=1 run '$r=Cdp (Pick) "Page.captureScreenshot" @{format="png"}; $p="$env:TEMP\pcweb_shot_'"${SESS}_$$"'.png"; [IO.File]::WriteAllBytes($p,[Convert]::FromBase64String($r.result.data)); $p' | tr -d '\r' | tail -1 > "$T/pw.txt"
+    RP=$(cat "$T/pw.txt"); tsx pull $HOST "$RP" -d "$T" >/dev/null; mv "$T"/pcweb_shot_*.png(N[1]) "$F"; tsx sh $HOST "Remove-Item '$RP' -ErrorAction SilentlyContinue" >/dev/null 2>&1 &!
+    echo "$F" ;;
   *) sed -n '2,29p' "$0"; exit 1 ;;
 esac

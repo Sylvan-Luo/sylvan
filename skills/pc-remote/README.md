@@ -60,3 +60,34 @@ pcwait [分钟=180]           # 等笔记本能连上（合盖睡着、断线时
   `new` 后本会话未保留标签超过 `PCWEB_MAX`（默认 3）关最旧的；SessionEnd 钩子 `pcweb-end` 在会话结束时后台 `done`
   （mini 上 ~/.cache/pcctl/sess/<会话> 是“用过 pcweb”的记号，日志 ~/.cache/pcctl/sessionend.log）。
 - 不关：pins.tsv 里标记保留的、keepsites.txt 每个网站留一个（默认教学网）、最后一个标签。
+
+## 资源隔离：不打扰老板、员工之间不抢（2026-12-07，后勤 · 资源隔离）
+起因：员工 b592 `pcweb new 闲鱼` 开的新窗口落在 Z 序第二层（只在老板前台窗口之下、盖住其他所有窗口），30 秒后另一个员工按坐标点微信，
+点进了闲鱼登录框。实测 `Target.createTarget`（不管 background 与否）都不会抢到 Windows 前台，但会盖在别的窗口上面；网页 window.open 的弹窗同理。
+
+- **前台守护** `win/guard.ps1` → `win/fg.cs` 的 `FgGuard`（事件驱动：SetWinEventHook 前台切换/窗口显示，几乎不占 CPU）。笔记本上部署在
+  `%LOCALAPPDATA%\ClaudeHubFg\`，pcctl 每次运行按内容哈希自动推送（.ps1 加 BOM）、写 guard.restart 让旧进程退出；
+  pcctl/pcweb 每次运行 `EnsureGuard`（心跳 guard.hb 超过 20 秒没更新就经 guard.vbs + WMI Win32_Process.Create 拉起，不随 tsx sh 结束）。
+  规则：专用 Chrome（命令行含 ClaudeChrome 的 chrome.exe）新显示的无 owner、非工具窗口，前台不是专用 Chrome 时压到 HWND_BOTTOM（0.6 秒后再压一次）；
+  前台从非专用 Chrome 切到专用 Chrome、且 0.8 秒内无键鼠输入 → 还给原窗口并压底层；`allow.txt`（pcweb front 写）里的窗口到期前不管；
+  `episode.txt` 到期且老板 1 秒没动 → 把焦点还给记下的窗口。日志 guard.log；`guard.off` 暂停；`guard.debug` 记录每次前台切换。
+- **pcctl 前台片段**（`win/fglib.ps1`）：`FgBegin`（新片段先等 `[Fg]::Idle()` ≥ PCCTL_IDLE 秒，记下前台窗口）/ `FgLease`（单条命令做完留 15 秒）/
+  `FgEnd`（unlock 立即还焦点）。还焦点 `Fg.Restore`：SetForegroundWindow → AttachThreadInput → 最后才按一下 F24。
+  mini 端锁文件 `~/.cache/pcctl-screen.lock` 照旧；单条命令做完写 “会话 现在+15s” 作为租约。
+- `pcctl type`、wx 的 set_clip/sendfile：先存老板剪贴板（文字/图片/HTML/文件列表），用完放回去。
+- `pcweb`：新窗口 `background:true`；`PCWEB_ID/PCWEB_TAB` 指到别的会话 30 分钟内用过的标签会被拒绝（`PCWEB_RO` 的 text/shot 只提醒；`PCWEB_FORCE=1` 强制）；
+  `front` 先 Page.bringToFront，再找到所在窗口、等老板停手 2 秒、真正调到前台，写 allow.txt 10 分钟。截图文件名带会话号和进程号。
+- `wx`（~/tools/wechat/wx）：send/sendfile/addfriend/read/show/hide 外面套 `pcctl held || pcctl lock … ; pcctl unlock`；
+  笔记本 wxagent 的自动“从托盘打开微信”在有员工前台片段时不动。
+- `acct`：平台账号占用锁，登记 `~/.local/state/acct/claims.json`（flock），默认 30 分钟到期，显示占用者的会话名（custom-title）。
+- `gpulock`：gpu 占用登记 `~/.local/state/gpulock/claims.json`，`--share --mem` 合计 ≤ 3500 MB 才允许同时跑；`gpups` 跑 python/训练且别人占着时提醒。
+- 已知限制：桌面助手同一时间最多 8 条 tsx 命令、笔记本 CPU 常满（12-07 实测 100%、可用内存 0.5 GB）→ 每条 tsx 命令十几到几十秒；
+  pku-homework 的 cdp.ps1 和 ~/data/cfa/topdf.sh 用 `/json/new` 在“最近的窗口”里开标签（会切换那个窗口当前显示的标签，不影响 CDP 操作）。
+
+### 老板在用电脑时不动前台（12-07 加急）
+- 默认 `PCCTL_IDLE=20` 秒、`PCCTL_IDLE_MAX=600` 秒；超时 `PCCTL_IDLE_TIMEOUT=fail`（默认，抛 FGBUSY，不动手；`pcctl lock` 退出码 75）/ `go`（照常做）。
+- 中途检查：每条 pcctl 动作后 `FgMark` 把系统时钟写进 inject.txt；下一步 `FgBegin` 用 `Fg.InputSince(mark,300ms)` 判断老板在我们之后有没有动过键鼠，动过就再等。
+  wx 自己注入完（已占锁的情况）调 `pcctl mark`。`pcctl lock` 等待期间 mini 锁按 N+IDLE_MAX+60 秒占着，拿到后改回 N 秒。
+- `pcweb front` 先 `pcctl lock 60`（等老板停手），调到前台后 `pcctl unlock --keep`（不还焦点）。wxagent 自动从托盘打开微信要求空闲 20 秒（config.json `reopen_idle`）。
+- 守护新增 `focus.log`：每次前台切换一行（时间、idle、员工前台操作中/专用Chrome/无输入被切(嫌疑)/有输入、注入几秒前、进程「标题」→ 进程「标题」）；`pcctl guard focus [N]`。
+- toast.ps1（会话台通知）是 WinRT ToastNotificationManager，不建窗口、不抢焦点。

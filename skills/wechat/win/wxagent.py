@@ -587,7 +587,7 @@ def loop(interval=4.0):
         if conf.get('auto_reopen', True) and feed.get('status') in ('closed', 'minimized'):
             if hidden_since is None:
                 hidden_since = time.time()
-            if time.time() - hidden_since >= 10 and time.time() - last_reopen >= 60 and idle_seconds() >= 3:
+            if time.time() - hidden_since >= 10 and time.time() - last_reopen >= 60 and idle_seconds() >= conf.get('reopen_idle', 20) and not fg_episode():
                 last_reopen = time.time()
                 try:
                     hh = L.find_main()
@@ -739,6 +739,15 @@ _WAS_HIDDEN = False
 BUSY = os.path.join(HERE, 'busy.lock')
 
 
+def fg_episode():
+    """有员工正在用 pcctl 做前台操作（%LOCALAPPDATA%\\ClaudeHubFg\\episode.txt 没到期）：后台的自动点击先别插手。"""
+    try:
+        a = open(os.path.join(os.environ.get('LOCALAPPDATA', ''), 'ClaudeHubFg', 'episode.txt'), encoding='utf-8').read().strip().split('\t')
+        return len(a) >= 3 and time.time() < float(a[2])
+    except Exception:
+        return False
+
+
 def busy():
     try:
         return time.time() - os.path.getmtime(BUSY) < 90
@@ -831,6 +840,7 @@ def open_chat(name):
 
 
 def restore_fg(prev):
+    L.restore_clip()          # 老板原来剪贴板里的东西放回去
     if prev:
         try:
             L.key(win32con.VK_MENU)

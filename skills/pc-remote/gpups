@@ -1,5 +1,8 @@
 #!/bin/zsh
 # 在 gpu 台式机上执行 PowerShell 脚本（参数或标准输入），避开 cmd 引号问题
 if [ $# -gt 0 ]; then s="$*"; else s=$(cat); fi
+# 要开跑 python/训练 而 gpu 被别的会话登记占用着：提醒（不拦），见 gpulock
+if [[ $s == *(python|train|Start-Process)* ]] && ! gpulock check 2>/tmp/gpulock.$$; then
+  echo "⚠ $(cat /tmp/gpulock.$$)。要跑占显存的任务请先 gpulock claim，别和别人抢显存（只是小脚本可忽略）。" >&2; fi; rm -f /tmp/gpulock.$$
 enc=$(printf '%s' "\$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $s" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
 exec ssh gpu "powershell -NoProfile -NonInteractive -EncodedCommand $enc"
