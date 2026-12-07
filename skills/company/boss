@@ -9,6 +9,12 @@
   boss ls                                        看本会话提交过、还没答复的请示
   有组长的组员：上面三种上报都会先到组长；组长能定的组长答复，红线事项组长加意见转老板。
 
+组内交流（同组的员工和组长都能用）：
+  boss peer <同事> "消息"     给同组同事发消息（建议、提问、请他帮忙看看、分享你做的工具），会推到他的会话
+                             同事写名字里的词或会话 id 前缀；每人每天最多 12 条，同一对同事每天最多 4 条
+  boss share "经验/工具/踩坑"  贴到本组交流板（不叫醒任何人，大家开工前翻一翻）
+  boss board [N]             看本组交流板最近 N 条（默认 30）和同组名单
+
 组长专用（详见 company 技能里的 LEADER.md 组长手册）：
   boss team                                      本组名单、今天的分数、待你处理的请示、最近两天的上报
   boss reply <编号> "答复"                        直接答复组员的请示（你能定的）
@@ -37,6 +43,30 @@ def api(m, p, b=None):
     c = C(); c.request(m, p, json.dumps(b, ensure_ascii=False).encode() if b is not None else None,
                        {'Host': '127.0.0.1:18765', 'X-CUI': '1', 'Content-Type': 'application/json'})
     return json.loads(c.getresponse().read())
+
+
+def peer(sid, cmd, a):
+    import time as _t
+    if cmd == 'peer':
+        if len(a) < 2:
+            sys.exit('用法：boss peer <同事> "消息"')
+        r = api('POST', '/api/company/peer', {'sid': sid, 'op': 'send', 'to': a[0], 'text': ' '.join(a[1:])})
+    elif cmd == 'share':
+        r = api('POST', '/api/company/peer', {'sid': sid, 'op': 'share', 'text': ' '.join(a)})
+    else:
+        r = api('POST', '/api/company/peer', {'sid': sid, 'op': 'board', 'n': int(a[0]) if a and a[0].isdigit() else 30})
+    if r.get('error'):
+        sys.exit('没成功：' + r['error'])
+    if cmd == 'peer':
+        print('已发给「%s」%s' % (r['to'], '' if r.get('delivered') else '（但没推进去：对方可能开在命令窗口里）'))
+    elif cmd == 'share':
+        print('已贴到组内交流板')
+    else:
+        print('【%s 交流板】同组：%s' % (r['group'], '；'.join('%s %s%s' % (m['sid'][:8], m['title'][:20], '（组长）' if m['leader'] else '') for m in r['members'])))
+        for x in r['items']:
+            print('- %s %s：%s' % (_t.strftime('%m-%d %H:%M', _t.localtime(x['t'])), x['who'], x['text']))
+        if not r['items']:
+            print('（交流板还是空的）')
 
 
 LEADER_CMDS = ('team', 'reply', 'escalate', 'redo', 'assign', 'hire', 'fire', 'score', 'mark', 'report')
@@ -83,6 +113,8 @@ def leader(sid, cmd, a):
     print('\n待你处理的请示：' + ('无' if not r['pending'] else ''))
     for x in r['pending']:
         print('  [%s] %s：%s' % (x['id'], x['who'], x['text'][:300]))
+    if r.get('peer_today'):
+        print('\n今天组内交流 %d 条' % len(r['peer_today']))
     print('\n最近两天的上报：')
     for x in r['recent'][-25:]:
         extra = ''
@@ -102,6 +134,8 @@ def main():
     if not sid:
         sys.exit('要在会话台的会话里运行（没有 CLAUDE_CODE_SESSION_ID）')
     cmd = a[0]
+    if cmd in ('peer', 'share', 'board'):
+        return peer(sid, cmd, a[1:])
     if cmd in LEADER_CMDS:
         return leader(sid, cmd, a[1:])
     if cmd == 'ls':
