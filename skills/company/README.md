@@ -8,3 +8,15 @@
 - **数据**：~/claude-ui/run/company/（inbox.json 请示和动态，reports/<daily|weekly|monthly>/<键>/<会话id>.md，_company.md 是公司汇总，
   read.json 已读，schedule.json 定时进度）。
 - **总控台**（会话台 /tasks）四个页签：待我处理 / 任务 / 员工（按部门 = 侧栏文件夹）/ 汇报。
+
+## 组长层 + 绩效（2026-12-07）
+- 小组 = 会话台里**有组长的文件夹**（folders.json 里 `leader` 字段；`POST /api/company/setleader {id, leader}` 设置）。
+  现在三组：日常事务组、量化组、外快商务组，各有一个「组长 · X」会话。名单记在 `~/claude-ui/run/company/groups.json`。
+- 组员的 `boss ask` 先到组长（status=leader），组长 `boss reply` 自己答复或 `boss escalate` 加意见转老板；
+  组长 2 小时（加急 30 分钟）没处理，服务端自动转老板。`boss done` 推给组长验收，组长可 `boss redo` 打回。
+- 组长命令：team / reply / escalate / redo / assign / hire / fire / score / mark / report（见 `boss -h`，手册 ~/.claude/skills/company/LEADER.md）。
+- 绩效：组长每天打 5 项分 → `run/company/perf/<日期>.json`；状态 ⭐/⚠ → `perf/status.json`；成本（token 当量）由 company-report daily 写
+  `perf/cost-<日期>.json`；老板在总控台对完成汇报 验收/点赞/打回（`/api/company/feedback`）。`GET /api/company/perf?period=daily|weekly|monthly&key=`
+  出绩效表、小组排行、周/月优秀员工。总控台：员工页按组显示（组长在上），汇报页有「汇报 / 绩效表 / 小组排行」，可直接用 `/tasks#perf`、`/tasks#rank`。
+- 时间表（watchd，北京时间）：22:30 员工日报 → 23:00 叫醒组长打分、交组日报（`_group_<组id>.md`）→ 23:50 `company-report summary` 重写公司日报；
+  周一 00:30 后出上周周报，每月 1 号出上月月报（都含组日报和绩效）。

@@ -7,12 +7,25 @@
   boss fyi "进展 / 风险 / 值得老板知道的事"      知会，不需要回复（会进当天汇报）
   boss done "做完了什么、产物在哪、还剩什么"      完成汇报
   boss ls                                        看本会话提交过、还没答复的请示
+  有组长的组员：上面三种上报都会先到组长；组长能定的组长答复，红线事项组长加意见转老板。
+
+组长专用（详见 company 技能里的 LEADER.md 组长手册）：
+  boss team                                      本组名单、今天的分数、待你处理的请示、最近两天的上报
+  boss reply <编号> "答复"                        直接答复组员的请示（你能定的）
+  boss escalate <编号> "组长意见"                  转老板（红线事项、拿不准的），附上你的意见
+  boss redo <编号> "原因"                         打回组员的完成汇报
+  boss assign <组员> "任务说明"                    给现有组员派活（组员可写名字里的词或 id 前缀）
+  boss hire --title "员工名" [--effort high] [--cwd ~/目录] "任务说明"   新招员工（新开会话进本组）
+  boss fire <组员>                                开除（会话移进回收站，30 天内可恢复）
+  boss score <组员> --done N --quality N --init N --ask N --cost N "依据（引用工作记录）"   每天打分，1–5
+  boss mark <组员> star|watch|normal ["原因"]       优秀 / 观察期 / 正常
+  boss report "组日报 Markdown"                    交今天的组日报（--day YYYY-MM-DD 补交）
 
 在会话台的会话里运行（靠 CLAUDE_CODE_SESSION_ID 认出是哪位员工）。
 """
 import json, os, sys, socket, http.client
 
-SOCK = os.path.expanduser('~/claude-ui/run/ui.sock')
+SOCK = os.environ.get('CUI_SOCK') or os.path.expanduser('~/claude-ui/run/ui.sock')
 
 
 class C(http.client.HTTPConnection):
@@ -26,6 +39,61 @@ def api(m, p, b=None):
     return json.loads(c.getresponse().read())
 
 
+LEADER_CMDS = ('team', 'reply', 'escalate', 'redo', 'assign', 'hire', 'fire', 'score', 'mark', 'report')
+
+
+def leader(sid, cmd, a):
+    flags, rest, i = {}, [], 0
+    while i < len(a):
+        if a[i].startswith('--') and i + 1 < len(a):
+            flags[a[i][2:]] = a[i + 1]; i += 2
+        else:
+            rest.append(a[i]); i += 1
+    b = {'sid': sid, 'op': cmd}
+    if cmd in ('reply', 'escalate', 'redo'):
+        if not rest:
+            sys.exit('要给编号')
+        b['id'], b['text'] = rest[0], ' '.join(rest[1:])
+    elif cmd in ('assign', 'fire', 'score', 'mark'):
+        if not rest:
+            sys.exit('要写是哪位组员')
+        b['who'] = rest[0]
+        if cmd == 'mark':
+            b['status'] = rest[1] if len(rest) > 1 else ''
+            b['text'] = ' '.join(rest[2:])
+        else:
+            b['text'] = ' '.join(rest[1:])
+        if cmd == 'score':
+            b['scores'] = {k: flags.get(k) for k in ('done', 'quality', 'init', 'ask', 'cost')}
+    elif cmd in ('hire', 'report'):
+        b['text'] = ' '.join(rest)
+        b.update({k: flags[k] for k in ('title', 'effort', 'cwd', 'model', 'day') if k in flags})
+    r = api('POST', '/api/company/leader', b)
+    if r.get('error'):
+        sys.exit('没成功：' + r['error'])
+    if cmd != 'team':
+        print('好了' + ('（新员工会话 %s）' % r['sid'] if cmd == 'hire' else ''))
+        return
+    print('【%s】%s' % (r['group'], r['day']))
+    mk = {'star': '⭐优秀', 'watch': '⚠观察期', 'normal': ''}
+    for m in r['members']:
+        t = m.get('today')
+        print('- %s  %s  %s  %s%s' % (m['sid'][:8], m['title'], m['status'], mk.get(m['mark'], ''),
+                                       ('  今日已打分 %.1f' % t['total']) if t else ''))
+    print('\n待你处理的请示：' + ('无' if not r['pending'] else ''))
+    for x in r['pending']:
+        print('  [%s] %s：%s' % (x['id'], x['who'], x['text'][:300]))
+    print('\n最近两天的上报：')
+    for x in r['recent'][-25:]:
+        extra = ''
+        if x.get('boss'):
+            extra = '  老板评价:%s %s' % ({'ok': '验收通过', 'like': '点赞', 'redo': '打回'}[x['boss']['verdict']], x['boss'].get('text', ''))
+        if x.get('redo'):
+            extra += '  （被打回 %d 次）' % len(x['redo'])
+        print('  [%s] %s %s：%s%s' % (x['id'], {'ask': '请示', 'fyi': '知会', 'done': '完成'}[x['kind']], x['who'],
+                                     x['text'][:160].replace('\n', ' '), extra))
+
+
 def main():
     a = sys.argv[1:]
     if not a or a[0] in ('-h', '--help'):
@@ -34,6 +102,8 @@ def main():
     if not sid:
         sys.exit('要在会话台的会话里运行（没有 CLAUDE_CODE_SESSION_ID）')
     cmd = a[0]
+    if cmd in LEADER_CMDS:
+        return leader(sid, cmd, a[1:])
     if cmd == 'ls':
         r = api('GET', '/api/company/inbox')
         mine = [x for x in r.get('asks', []) if x['sid'] == sid]
@@ -52,6 +122,11 @@ def main():
     r = api('POST', '/api/company/post', {'sid': sid, 'kind': cmd, 'text': ' '.join(text), 'options': opts, 'urgent': urgent})
     if r.get('error'):
         sys.exit('没交上去：' + r['error'])
+    if r.get('leader'):
+        print({'ask': '已提交给组长（编号 %s）。组长能定的会直接答复你，红线事项组长会转老板；答复会自动推回本会话。先做不依赖这个决定的部分，别干等。',
+               'fyi': '已知会（编号 %s），组长和日报里都看得到。',
+               'done': '完成汇报已交（编号 %s），组长会验收。'}[cmd] % r['id'])
+        return
     print({'ask': '已提交老板（编号 %s）。老板在总控台回复后，答复会自动推回本会话。先做不依赖这个决定的部分，做完就结束这一轮，别干等。',
            'fyi': '已知会老板（编号 %s），会进当天汇报。',
            'done': '完成汇报已交到总控台（编号 %s）。'}[cmd] % r['id'])

@@ -4,6 +4,7 @@
   company-report daily  [YYYY-MM-DD]   某天（北京时间）的日报，默认今天
   company-report weekly [YYYY-MM-DD]   那一天所在周（周一到周日）的周报，默认本周
   company-report monthly [YYYY-MM]     某月的月报，默认本月
+  company-report summary [YYYY-MM-DD]  重写某天的公司汇总（把组长交的组日报、绩效打分也算进去）
 
 日报按每位员工（会话台会话）当天的真实工作记录代写：老板交代的事、员工的回复、做过的操作、报给总控台的
 请示/知会/完成汇报。只依据记录，不编造；当天没干活的员工不写。周报、月报由日报汇总。
@@ -57,9 +58,13 @@ def boss_items(t0, t1):
     return out
 
 
+COST = {}
+
+
 def day_log(path, t0, t1):
     """一位员工在 [t0, t1) 里的工作记录（按时间）。"""
     lines, n_ai = [], 0
+    COST[path] = 0; seen = set()
     for l in open(path, errors='replace'):
         if not l.startswith('{"parentUuid"'):
             continue
@@ -78,6 +83,12 @@ def day_log(path, t0, t1):
             continue
         if not (t0 <= e < t1):
             continue
+        u = (d.get('message') or {}).get('usage') if d['type'] == 'assistant' else None
+        mid = (d.get('message') or {}).get('id')
+        if u and mid not in seen:                  # 成本：折算成“token 当量”（缓存读按 1/10 计）
+            seen.add(mid)
+            COST[path] += (u.get('input_tokens') or 0) + (u.get('cache_creation_input_tokens') or 0) \
+                + (u.get('cache_read_input_tokens') or 0) // 10 + 5 * (u.get('output_tokens') or 0)
         hm = datetime.datetime.fromtimestamp(e, BJ).strftime('%H:%M')
         c = (d.get('message') or {}).get('content')
         if d['type'] == 'user':
@@ -159,12 +170,47 @@ def daily(date):
         except Exception as e:
             print('  员工日报失败', who, e, file=sys.stderr)
             return None
+    cost = {os.path.basename(p)[:-6]: c for p, c in COST.items() if c}
+    os.makedirs(os.path.join(CO, 'perf'), exist_ok=True)
+    with open(os.path.join(CO, 'perf', 'cost-%s.json' % key), 'w') as f:
+        json.dump(cost, f)
     with ThreadPoolExecutor(3) as ex:
         parts = [p for p in ex.map(one, jobs) if p]
     if parts:
-        txt = ask_model('sonnet', CO_DAILY.format(date=key), '\n\n'.join(parts) + '\n\n【还没答复的请示】\n' + open_asks_text())
-        write(os.path.join(out, '_company.md'), '# 公司日报 · %s\n\n%s' % (key, txt))
+        summary(date)
     print('日报 %s：%d 位员工' % (key, len(parts)))
+
+
+def perf_text(key):
+    try:
+        d = json.load(open(os.path.join(CO, 'perf', key + '.json')))
+    except Exception:
+        return '（今天组长还没打分）'
+    names = {}
+    for path in glob.glob(os.path.join(PROJ, '*', '*.jsonl')):
+        sid = os.path.basename(path)[:-6]
+        if sid in d:
+            names[sid] = title_of(path)
+    return '\n'.join('- %s：%.1f 分（完成%d 质量%d 主动%d 请示%d 成本%d）%s' % (
+        names.get(k, k[:8]), v['total'], *[v['scores'][x] for x in ('done', 'quality', 'init', 'ask', 'cost')], v.get('note', '')[:200])
+        for k, v in sorted(d.items(), key=lambda kv: -kv[1]['total']))
+
+
+def summary(date):
+    """公司日报：员工日报 + 组日报 + 绩效 + 未答复请示。22:30 先出一版，组长交完组日报后（23:50）再重写一次。"""
+    key = date.isoformat(); out = os.path.join(REP, 'daily', key)
+    emp, grp = [], []
+    for f in sorted(glob.glob(os.path.join(out, '*.md'))):
+        b = os.path.basename(f)
+        if b == '_company.md':
+            continue
+        (grp if b.startswith('_group_') else emp).append(open(f, encoding='utf-8').read())
+    if not emp and not grp:
+        return
+    prompt = CO_DAILY.format(date=key) + ('\n公司分小组（组长管组员）。有组日报时，按小组组织“重点进展”，并加一节 ## 绩效（每组一句话：谁表现好、谁要注意）。' if grp else '')
+    txt = ask_model('sonnet', prompt, '【组日报】\n' + ('\n\n'.join(grp) or '（还没交）') + '\n\n【员工日报】\n' + '\n\n'.join(emp)
+                    + '\n\n【组长打分】\n' + perf_text(key) + '\n\n【还没答复的请示】\n' + open_asks_text())
+    write(os.path.join(out, '_company.md'), '# 公司日报 · %s\n\n%s' % (key, txt))
 
 
 def roll(kind, key, days, label):
@@ -175,6 +221,9 @@ def roll(kind, key, days, label):
         for f in glob.glob(os.path.join(REP, 'daily', d.isoformat(), '*.md')):
             per.setdefault(os.path.basename(f)[:-3], []).append(open(f, encoding='utf-8').read())
     company = per.pop('_company', [])
+    groups = [t for k in list(per) if k.startswith('_group_') for t in per.pop(k)]
+    perf = '\n'.join('【%s】\n%s' % (d.isoformat(), perf_text(d.isoformat())) for d in days
+                     if os.path.exists(os.path.join(CO, 'perf', d.isoformat() + '.json')))
     prompt_emp = ('下面是员工这一%s的每日日报。请以这位员工的口吻写给老板的**%s**，中文 Markdown：\n'
                   '## 本%s完成\n## 关键成果与数据\n## 还在进行 / 下%s计划\n## 需要老板决定的事\n## 问题与风险\n'
                   '只依据日报，不编造；合并重复，突出结果，不超过 600 字。') % (label, label + '报', label, label)
@@ -195,7 +244,9 @@ def roll(kind, key, days, label):
         txt = ask_model('sonnet', ('下面是公司各位员工这一%s的%s报，和每天的公司日报。请写给老板的**公司%s报**，中文 Markdown：\n'
                                    '## 一句话总览\n## 需要老板拍板\n## 各项目进展（按项目/部门）\n## 风险与问题\n## 下%s重点\n'
                                    '只依据材料，不编造；老板 3 分钟能看完。') % (label, label, label, label),
-                        '\n\n'.join(parts) + '\n\n【每日公司日报】\n' + '\n\n'.join(company[-31:]) + '\n\n【还没答复的请示】\n' + open_asks_text())
+                        '\n\n'.join(parts) + '\n\n【每日公司日报】\n' + '\n\n'.join(company[-31:]) + '\n\n【组日报】\n' + '\n\n'.join(groups[-40:])
+                        + '\n\n【每日绩效打分】\n' + (perf or '无') + '\n\n【还没答复的请示】\n' + open_asks_text()
+                        + '\n\n（若有绩效数据：加一节 ## 绩效与评优，写本%s优秀员工、要进观察期的员工、各小组排名，并引用数据。）' % label)
         write(os.path.join(out, '_company.md'), '# 公司%s报 · %s\n\n%s' % (label, key, txt))
     print('%s报 %s：%d 位员工' % (label, key, len(parts)))
 
@@ -207,6 +258,8 @@ def main():
     today = datetime.datetime.now(BJ).date()
     if a[0] == 'daily':
         daily(datetime.date.fromisoformat(a[1]) if len(a) > 1 else today)
+    elif a[0] == 'summary':
+        summary(datetime.date.fromisoformat(a[1]) if len(a) > 1 else today)
     elif a[0] == 'weekly':
         d = datetime.date.fromisoformat(a[1]) if len(a) > 1 else today
         mon = d - datetime.timedelta(days=d.weekday())
