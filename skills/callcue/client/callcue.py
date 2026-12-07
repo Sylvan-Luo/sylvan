@@ -14,8 +14,8 @@ os.makedirs(APP, exist_ok=True)
 CONF_PATH = os.path.join(APP, "config.json")
 DEFAULT_CONF = {
     "ssh": r"C:\Windows\System32\OpenSSH\ssh.exe",
-    "ssh_config": r"D:\ClaudeHub\hs-motor\config",
-    "hosts": ["claude-motor-relay", "claude-motor-direct"],
+    "ssh_config": "",            # 本机的 ssh 配置文件和主机别名写在 %LOCALAPPDATA%\callcue\config.json
+    "hosts": [],
     "remote_sock": "/Users/<you>/.callcue/brain.sock",
     "remote_cmd": "~/tools/callcue/brain.sh",
     "local_port": 47391,
@@ -235,7 +235,7 @@ class BrainLink:
     def _start_ssh(self, host):
         if self.ssh and self.ssh.poll() is None:
             self.ssh.kill()
-        args = [CONF["ssh"], "-F", CONF["ssh_config"], "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+        args = [CONF["ssh"]] + (["-F", CONF["ssh_config"]] if CONF["ssh_config"] else []) + ["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
                 "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
                 "-L", "127.0.0.1:%d:%s" % (CONF["local_port"], CONF["remote_sock"]), host, CONF["remote_cmd"]]
         self.ssh = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -256,6 +256,8 @@ class BrainLink:
                 try:
                     s, f, hello = self._try_connect()          # 已有转发（上次没关）就直接用
                 except OSError:
+                    if not CONF["hosts"]:
+                        self.on_status("没配置 ssh 主机：在 %LOCALAPPDATA%\\callcue\\config.json 里写 hosts / ssh_config"); time.sleep(30); continue
                     host = CONF["hosts"][n % len(CONF["hosts"])]
                     self.on_status("正在连 mini 大脑（%s）…" % host)
                     if not self._start_ssh(host):

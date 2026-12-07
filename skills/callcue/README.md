@@ -17,6 +17,7 @@ mini brain.py（~/.venvs/callcue，按需拉起，30 分钟没连接自己退出
 笔记本 `%LOCALAPPDATA%\callcue\config.json`（覆盖 callcue.py 里的 DEFAULT_CONF：ssh 主机、端口、silence、font、asr）。
 
 ## 部署 / 更新笔记本端
+笔记本 `%LOCALAPPDATA%\callcue\config.json` 必须写 `ssh_config`（ClaudeHub 给的 ssh 配置文件）和 `hosts`（中转、直连两个主机别名），本机副本在 ~/data/tools/callcue/laptop/config.json（不进仓库）。
 ```bash
 tsx push mac -f ~/tools/callcue/client/callcue.py -d 'C:\Users\<用户>\AppData\Local\callcue'
 tsx sh mac 'python -m pip install --user -i https://pypi.tuna.tsinghua.edu.cn/simple soundcard'   # 只需一次；websocket-client、numpy 已有
