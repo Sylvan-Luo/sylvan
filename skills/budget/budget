@@ -7,6 +7,7 @@
   budget --json          JSON 输出（总控台加栏用）
   budget set 组=百分比 ... [--reserve 8]   重新定预算（各组到重置前可用的“占 7 天额度百分比”）
   budget day [YYYY-MM-DD] [组名]   某天（北京日期，默认今天）各组/员工用量，组长写日报用
+  budget tell "消息" [组名...]   peer 不通时经会话台 /api/send 直发给各组长（默认除后勤外的全部组长；只发组长、一条讲清）
   budget alert           给哨兵 cui-watch check 用：只在 新周期 / 每天一次例行 / 某组明显超支 / 照现速撑不到重置 时打印
 
 原理：从 ~/.claude/projects/**.jsonl 的 assistant usage 按 Opus 价格加权（相对值）累加，
@@ -298,7 +299,7 @@ def alert(d):
     json.dump(st, open(st_f, 'w'))
     if ntc: notice(ntc)
     if out:
-        if ntc: out.append('（上面的【加活/放慢/5 小时窗口】已写进 budget.md「通知」一节；用 boss fyi 告诉组长「组长 · 后勤组」转发各组。）')
+        if ntc: out.append('（上面的【加活/放慢/5 小时窗口】已写进 budget.md「通知」一节。先看 budget 确认不是短时毛刺，再用 budget tell "一条讲清的消息" 发给各组长，并 boss fyi 报组长「组长 · 后勤组」。）')
         print('\n'.join(out))
 
 
@@ -315,6 +316,18 @@ def show_day(d, only=None):
         if only:
             for m in sorted(G['members'], key=lambda m: -m['day']):
                 if m['day'] >= 0.05: print(f"      {m['sid']} {m['title'][:30]:<30} {m['day']:5.2f}%")
+
+
+def tell(msg, only):
+    g = json.load(open(GROUPS))
+    for gn, sid in g['leaders'].items():
+        if (only and not any(o in gn for o in only)) or (not only and gn == '后勤组'):
+            continue
+        body = json.dumps({'sid': sid, 'text': '（后勤 · 额度预算 通知）' + msg, 'steer': False}, ensure_ascii=False)
+        r = subprocess.run(['curl', '-s', '--max-time', '10', '--unix-socket', f'{RUN}/ui.sock', '-H', 'Host: 127.0.0.1:18765',
+                            '-H', 'X-CUI: 1', '-H', 'Content-Type: application/json', '--data-binary', '@-', 'http://x/api/send'],
+                           input=body, capture_output=True, text=True).stdout
+        print(gn, '→', r.strip()[:80])
 
 
 def main():
@@ -335,6 +348,8 @@ def main():
         json.dump(bud, open(BUDGET, 'w'), ensure_ascii=False, indent=1)
         print('已写', BUDGET, '合计', sum(gb.values()), '+ 应急', reserve, '/ 剩余', d['left_pct'])
         return
+    if a and a[0] == 'tell':
+        tell(a[1], a[2:]); return
     if a and a[0] == 'day':
         rest = a[1:]
         day = rest.pop(0) if rest and re.match(r'^\d{4}-\d{2}-\d{2}$', rest[0]) else None
