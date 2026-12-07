@@ -42,8 +42,9 @@ function KK{ if($env:PCWEB_SESSION){$env:PCWEB_SESSION}else{'shared'} }
 function Own{ $f="$SD\$(KK).own"; if(Test-Path $f){ @(Get-Content $f | ?{$_}) } else { @() } }
 function SetCur($id){ Set-Content "$SD\$(KK).cur" $id; $o=@(Own); if($o -notcontains $id){ Add-Content "$SD\$(KK).own" $id } }
 function Owner($id){ foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ if(@(Get-Content $f.FullName) -contains $id){ return $f.BaseName } }; return $null }
-function Prune{ $live=@(Tabs|%{$_.id}); foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ $keep=@(Get-Content $f.FullName | ?{ $_ -and ($live -contains $_) }); if($keep.Count){ Set-Content $f.FullName $keep } else { Remove-Item $f.FullName; Remove-Item ($f.FullName -replace '\.own$','.cur') -ErrorAction SilentlyContinue } }
-  if(Test-Path "$SD\pins.tsv"){ $p=@(Get-Content "$SD\pins.tsv" -Encoding UTF8|?{ $_ -and ($live -contains ($_ -split "`t")[0]) }); if($p.Count){ Set-Content "$SD\pins.tsv" -Encoding UTF8 $p } else { Remove-Item "$SD\pins.tsv" } } }
+# 只在内容真变了才写（以前每次都重写 .own，改掉了修改时间，所有会话永远“闲置0h”，自动回收从不生效）
+function Prune{ $live=@(Tabs|%{$_.id}); foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ $all=@(Get-Content $f.FullName | ?{ $_ }); $keep=@($all | ?{ $live -contains $_ }); if($keep.Count){ if($keep.Count -ne $all.Count){ Set-Content $f.FullName $keep } } else { Remove-Item $f.FullName; Remove-Item ($f.FullName -replace '\.own$','.cur') -ErrorAction SilentlyContinue } }
+  if(Test-Path "$SD\pins.tsv"){ $pa=@(Get-Content "$SD\pins.tsv" -Encoding UTF8|?{ $_ }); $p=@($pa|?{ $live -contains ($_ -split "`t")[0] }); if($p.Count){ if($p.Count -ne $pa.Count){ Set-Content "$SD\pins.tsv" -Encoding UTF8 $p } } else { Remove-Item "$SD\pins.tsv" } } }
 # —— 标签收纳：保留标记、活跃时间、自动归属、回收 ——
 $PF="$SD\pins.tsv"
 function NowS{ [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
@@ -51,7 +52,8 @@ function Pins{ if(Test-Path $PF){ @(Get-Content $PF -Encoding UTF8 | ?{$_} | %{ 
 function SavePins($p){ if(@($p).Count){ Set-Content $PF -Encoding UTF8 (@($p)|%{ "$($_.id)`t$($_.who)`t$($_.note)`t$($_.t)" }) } elseif(Test-Path $PF){ Remove-Item $PF } }
 function KeepSites{ $f="$SD\keepsites.txt"; if(-not (Test-Path $f)){ Set-Content $f -Encoding UTF8 'https://course.pku.edu.cn/*' }; @(Get-Content $f -Encoding UTF8 | ?{$_ -and $_ -notmatch '^#'}) }
 function Touch{ Set-Content "$SD\$(KK).last" (NowS) }
-function IdleH($k){ $fs=@("$SD\$k.last","$SD\$k.cur","$SD\$k.own")|?{Test-Path $_}|%{(Get-Item $_).LastWriteTime}|sort -Descending; if(-not $fs){return 999}; [math]::Round(((Get-Date)-$fs[0]).TotalHours,1) }
+# 闲置时间以 .last（该会话最后一次调用 pcweb，Touch 写）为准；没有 .last 的老会话才看 .cur（.own 会被别人的弹窗归属改动，不可靠）
+function IdleH($k){ $f= if(Test-Path "$SD\$k.last"){"$SD\$k.last"} elseif(Test-Path "$SD\$k.cur"){"$SD\$k.cur"} elseif(Test-Path "$SD\$k.own"){"$SD\$k.own"} else {$null}; if(-not $f){return 999}; [math]::Round(((Get-Date)-(Get-Item $f).LastWriteTime).TotalHours,1) }
 function BrowserWs{ ((Invoke-WebRequest -UseBasicParsing http://127.0.0.1:9222/json/version).Content|ConvertFrom-Json).webSocketDebuggerUrl }
 # 点链接弹出的新标签（openerId）归开它的那个会话
 function Attrib{ $r=CdpUrl (BrowserWs) 'Target.getTargets' @{}; $x=@($r.result.targetInfos|?{$_.type -eq 'page' -and $_.openerId})
