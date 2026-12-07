@@ -2,7 +2,7 @@
 # pcctl — 看用户 Windows 电脑的屏幕、操作鼠标键盘（经 tsx sh，在用户桌面会话里运行）
 # 用法:
 #   pcctl shot [宽度=1280]          截全屏，打印本地 png 路径（坐标按原始分辨率，打印缩放比例）
-#   pcctl move X Y                  移动鼠标（原始屏幕像素坐标）
+#   pcctl move X Y [--screen]       移动鼠标（X Y = 截图坐标×缩放；多屏时自动加虚拟屏原点。--screen：X Y 是真正的屏幕坐标，可为负）
 #   pcctl click X Y | dclick X Y | rclick X Y
 #   pcctl scroll N                  滚轮（正数向上，负数向下，单位格）
 #   pcctl type '文字'               经剪贴板粘贴（支持中文）
@@ -116,11 +116,13 @@ case $cmd in
     F="$OUT/shot_$(date +%H%M%S)_${SESS}_$$.png"
     sips -Z $W "$T"/pcctl_shot_*.png(N[1]) --out "$F" >/dev/null
     SZ=$(cut -d'|' -f1 <"$T/size.txt"); OW=${SZ%x*}
-    echo "$F  原始=$SZ  缩放=$(echo "scale=4;$OW/$W"|bc)（截图坐标×此值=原始坐标）" ;;
-  move)   run "[W]::SetCursorPos($1,$2)|Out-Null" ;;
-  click)  run "[W]::SetCursorPos($1,$2)|Out-Null;Clk 2 4" ;;
-  dclick) run "[W]::SetCursorPos($1,$2)|Out-Null;Clk 2 4;Start-Sleep -m 80;Clk 2 4" ;;
-  rclick) run "[W]::SetCursorPos($1,$2)|Out-Null;Clk 8 16" ;;
+    echo "$F  原始=$SZ  缩放=$(echo "scale=4;$OW/$W"|bc)（截图坐标×此值=原始坐标，直接传给 pcctl click/move；多屏原点已自动处理）" ;;
+  # 坐标 = pcctl shot 截图里的坐标 × 打印的缩放比例（“截图原始坐标”）。多屏时截图左上角是虚拟屏原点（左边副屏会让它变成负数，
+  # 如老板笔记本 -3840,0），这里自动加回原点再点；单屏原点是 0，和以前一样。要用真正的屏幕坐标（可为负）加 --screen。（2026-12-07 修）
+  move|click|dclick|rclick)
+    if [ "$3" = --screen ]; then O='$ox=0;$oy=0'; else O='$vs=[System.Windows.Forms.SystemInformation]::VirtualScreen;$ox=$vs.Left;$oy=$vs.Top'; fi
+    case $cmd in move) A="";; click) A="Clk 2 4";; dclick) A="Clk 2 4;Start-Sleep -m 80;Clk 2 4";; rclick) A="Clk 8 16";; esac
+    run "$O;[W]::SetCursorPos($1+\$ox,$2+\$oy)|Out-Null;$A" ;;
   scroll) run "[W]::mouse_event(0x800,0,0,$(( $1 * 120 )),[UIntPtr]::Zero)" ;;
   type)   B64=$(printf '%s' "$1" | base64)
           # 先存下老板剪贴板里原来的文字/图片，粘贴完放回去

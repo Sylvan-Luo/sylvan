@@ -5,7 +5,7 @@ description: 远程操作用户自己的 Windows 电脑（也管笔记本合盖�
 
 # pc-remote（pcctl / pcweb / gpups）
 
-- `pcctl shot` → 看截图 → 坐标乘以打印的缩放比例 → `pcctl click X Y`；`pcctl type '中文'`、`pcctl key '{ENTER}'`。
+- `pcctl shot` → 看截图 → 坐标乘以打印的缩放比例 → `pcctl click X Y`（多屏时截图左上角不是屏幕原点，pcctl 会自动加回虚拟屏原点，直接传“截图坐标×缩放”即可，别自己再加减偏移；真正屏幕坐标用 `--screen`）；`pcctl type '中文'`、`pcctl key '{ENTER}'`。
 - `pcweb start` 打开专用 Chrome；`pcweb tabs` / `open URL` / `text` / `eval 'JS'` / `clicktext '按钮文字'` / `shot`；`PCWEB_TAB=n` 指定标签（只限自己的）。
 - `gpups '命令'` 或 `gpups <<'EOF' … EOF`：在 gpu 台式机上执行 PowerShell（跑占显存的任务前先 `gpulock claim`）。
 

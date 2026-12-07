@@ -1101,32 +1101,71 @@ def add_friend(keyword, msg, remark='', dry=True, stage='send'):
             f = t2.replace(' ', '')
             if '验证信息' in f or '发送添加朋友' in f or '申请添加朋友' in f:
                 vlabel = (x, y + hh); break
-        if vlabel:
-            L.click(ld2 + vlabel[0] + 20, td2 + vlabel[1] + 24)
-        else:
-            L.click((ld2 + rd2) / 2, td2 + 110)
-        time.sleep(0.2)
-        L.key(win32con.VK_CONTROL, ord('A')); L.key(win32con.VK_DELETE); time.sleep(0.15)
-        L.set_clip(msg); L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.4)
-        if remark:
-            if _click_in(dlg2, ['备注名', '备注'], right=True):
-                time.sleep(0.2)
-                L.key(win32con.VK_CONTROL, ord('A')); L.key(win32con.VK_DELETE)
-                L.set_clip(remark); L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.3)
-        _shot(dlg2, '6_filled')
-        if dry or stage == 'filled':
-            if old or dlg2:
-                win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)
-            return {'ok': True, 'dry': True, 'stage': 'filled',
-                    'msg': '已填好给「%s」的好友申请（未发送）：%s' % (keyword, msg)}
+        def _norm(x):
+            return re.sub(r'[\W_]', '', x or '')
 
-        # 6) 发送（“确定”/“发送”按钮）
-        sent = _click_in(dlg2, ['确定', '发送', '完成'])
-        time.sleep(1.2)
-        _shot(dlg2, '7_sent')
-        return {'ok': True, 'sent': bool(sent), 'to': keyword,
-                'msg': '已发送给「%s」的好友申请' % keyword + ('' if sent else '（没点到发送按钮，请看 add_7_sent.png）')}
+        def _has(text, w):
+            t = _norm(text)
+            return bool(t) and (t[:6] in _norm(_ocr_text(w)))
+
+        # 验证语：点输入框 → 全选删除 → 粘贴 → OCR 核对真的填进去了；没填进去换个位置再试一次；还不行就取消、不发（默认验证语绝不能发出去）
+        spots = []
+        if vlabel:
+            spots.append((ld2 + vlabel[0] + 20, td2 + vlabel[1] + 24))
+            spots.append((ld2 + (rd2 - ld2) / 2, td2 + vlabel[1] + 45 * L.dpi_scale(dlg2)))
+        spots.append(((ld2 + rd2) / 2, td2 + 110 * L.dpi_scale(dlg2)))
+        filled = False
+        for (cx, cy) in spots:
+            L.activate(dlg2)
+            L.click(cx, cy); time.sleep(0.25)
+            L.key(win32con.VK_CONTROL, ord('A')); L.key(win32con.VK_DELETE); time.sleep(0.15)
+            L.set_clip(msg); L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.5)
+            if _has(msg, dlg2):
+                filled = True; break
+        remark_ok = True
+        if filled and remark:
+            remark_ok = False
+            for _ in range(2):
+                if _click_in(dlg2, ['备注名', '备注'], right=True):
+                    time.sleep(0.25)
+                    L.key(win32con.VK_CONTROL, ord('A')); L.key(win32con.VK_DELETE)
+                    L.set_clip(remark); L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.4)
+                    if _has(remark, dlg2):
+                        remark_ok = True; break
+        _shot(dlg2, '6_filled')
+        if not filled or not remark_ok:
+            win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)      # 取消（等同点 ×），不发
+            return {'ok': False, 'sent': False, 'stage': 'filled',
+                    'msg': ('验证语没填进去' if not filled else '备注没填进去') + '，已取消申请、没有发送（截图 add_6_filled.png）'}
+        if dry or stage == 'filled':
+            win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)
+            return {'ok': True, 'dry': True, 'stage': 'filled',
+                    'msg': '已填好给「%s」的好友申请并核对无误（未发送，已取消）：%s' % (keyword, msg)}
+
+        # 6) 发送（“确定”/“发送”按钮）——以对话框消失为准，不以“点了按钮”为准
+        L.activate(dlg2)
+        clicked = _click_in(dlg2, ['确定', '发送'])
+        gone = False
+        for _ in range(12):
+            time.sleep(0.25)
+            if not win32gui.IsWindow(dlg2) or not win32gui.IsWindowVisible(dlg2):
+                gone = True; break
+        if not gone:
+            _shot(dlg2, '7_sent')
+            win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)      # 没发出去：取消掉，别把对话框留在老板屏幕上
+            return {'ok': False, 'sent': False, 'to': keyword,
+                    'msg': '点了“确定”但申请框没关（%s），判定没发出去，已取消（截图 add_7_sent.png）' % ('点到了按钮' if clicked else '没找到按钮')}
+        return {'ok': True, 'sent': True, 'to': keyword, 'msg': '已发送给「%s」的好友申请（申请框已关闭）' % keyword}
     finally:
+        # 不管成败，把这次流程留下的“申请添加朋友”/“添加朋友”窗口都关掉（等同取消），不留在老板屏幕上
+        try:
+            for _ in range(3):
+                w = _win_by_title(h, ['申请添加朋友', '添加朋友'])
+                if not w:
+                    break
+                win32gui.PostMessage(w, win32con.WM_CLOSE, 0, 0); time.sleep(0.4)
+        except Exception:
+            pass
         try:
             os.remove(BUSY)
         except OSError:
