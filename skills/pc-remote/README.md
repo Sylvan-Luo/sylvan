@@ -91,3 +91,9 @@ pcwait [分钟=180]           # 等笔记本能连上（合盖睡着、断线时
 - `pcweb front` 先 `pcctl lock 60`（等老板停手），调到前台后 `pcctl unlock --keep`（不还焦点）。wxagent 自动从托盘打开微信要求空闲 20 秒（config.json `reopen_idle`）。
 - 守护新增 `focus.log`：每次前台切换一行（时间、idle、员工前台操作中/专用Chrome/无输入被切(嫌疑)/有输入、注入几秒前、进程「标题」→ 进程「标题」）；`pcctl guard focus [N]`。
 - toast.ps1（会话台通知）是 WinRT ToastNotificationManager，不建窗口、不抢焦点。
+
+### pin/unpin/close 防误操作（12-07，工单 a5bec26e）
+- 纯序号（1–3 位数字）指标签时 `IdxCheck` 回显 ID 和标题；是别的会话的、或已被别人 pin 的 → 拒绝，提示改用 ID 前缀（PCWEB_FORCE=1 强制）。
+  `PCWEB_TAB=n pcweb close` 同样规则。
+- `PinLog`：pin / unpin / close 有保留标记的 / Prune 发现标签已关而删掉保留，各记一行到笔记本 `%LOCALAPPDATA%\ClaudeChrome\sess\pins.log`
+  （时间、会话、操作、标签ID、标题、原: 谁: 备注、新: 谁: 备注）。

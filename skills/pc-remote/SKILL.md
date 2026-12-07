@@ -50,4 +50,5 @@ description: 远程操作用户自己的 Windows 电脑（也管笔记本合盖�
   `gpups` 要跑 python/训练而别人占着时会提醒。
 
 ## 标签收纳（必读 browser-tidy 技能）
+**pin / unpin / close 一律用 ID 前缀**（`pcweb tabs` 里花括号那 8 位），不要用序号——序号随标签增减会变，对错了会动到别人的标签。用纯序号时会回显它指的 ID 和标题；指到别的会话的标签、或已被别人 pin 的，直接拒绝（`PCWEB_FORCE=1` 才强制）。每次改保留标记都记进笔记本 `%LOCALAPPDATA%\ClaudeChrome\sess\pins.log`（时间、谁、操作、ID、原备注→新备注），误取消了能查回原备注。
 换网址用 `pcweb open`，少用 `new`；浏览器的活干完执行 `pcweb done`；要留的页面 `pcweb pin 序号 "备注"`（用户要留加 `--user`）。闲置 3 小时的会话标签会被自动回收。
