@@ -542,12 +542,27 @@ def filetest(path, speak=False):
         segn[0] += 1; ends[segn[0]] = end_t
         link.send({"t": "audio", "who": who, "seg": segn[0], "drop": not end_t, "pcm": base64.b64encode(pcm).decode()})
     vad = VAD("other", on_seg, silence=CONF["silence"], floor=0.002, on_part=on_part)
+    cloud = None
+    if "--cloud" in sys.argv:
+        k = read_cred("callcue-dashscope")
+        def fin(t):
+            if t.strip():
+                segn[0] += 1; ends[segn[0]] = vad.last_voice
+                ev.put({"t": "text", "seg": segn[0], "asr_ms": 0, "text": "(云)" + t})
+                link.send({"t": "text", "who": "other", "text": t})
+        cloud = AliyunASR(k, lambda t: None, fin, lambda s: print("status:", s)); k = None
+        vad.on_seg = lambda *x: None; vad.on_part = None
+        while not cloud.ok: time.sleep(0.1)
     t0 = time.time()
     def feeder():
         for i in range(0, len(a) - FRAME, FRAME):
             while time.time() < t0 + i / SR: time.sleep(0.005)
             vad.feed(a[i:i + FRAME])
-        for _ in range(40): vad.feed(np.zeros(FRAME, np.float32)); time.sleep(0.03)
+            if cloud: cloud.feed(a[i:i + FRAME])
+        for _ in range(60):
+            vad.feed(np.zeros(FRAME, np.float32))
+            if cloud: cloud.feed(np.zeros(FRAME, np.float32))
+            time.sleep(0.03)
     threading.Thread(target=feeder, daemon=True).start()
     end = None; cue = ""; first = None; stats = []
     deadline = t0 + len(a) / SR + 20

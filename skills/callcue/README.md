@@ -28,10 +28,12 @@ tsx sh mac 'python -m pip install --user -i https://pypi.tuna.tsinghua.edu.cn/si
 - `python callcue.py --selftest`：采 15 秒两路音量 + 连一次大脑
 - `python callcue.py --file x.wav`：把 16k 单声道 wav 按实时节奏喂给断句器 → 大脑，打印识别、台词、延迟（不出声）
 - `pythonw callcue.py --demo x.wav`：开窗口、自动开始、小音量用扬声器播放 wav 让 loopback 采（会出声、会弹窗，先 `pcctl lock`）
+- `python callcue.py --file x.wav --cloud`：同上，但对方声道走阿里云
+- `python keyxfer.py <专用Chrome标签ID前缀>`：把百炼“创建 API Key”弹窗里的 Key 直接写进凭据管理器（不打印）。读含 Key 的页面时绝不用 pcweb text/shot
 - `python callcue.py --cloudtest`：测阿里云连通（没 Key 用假 Key，应 401）
 - mini：`brain.sh ensure|stop`，日志 `~/.callcue/brain.log`；笔记本日志 `%LOCALAPPDATA%\callcue\callcue.log`（含每句延迟）
 
-实测（2026-12-07，mini 识别）：对方说完 → 首字 2.3–2.8s，→ 整句约 3.1s；其中断句等待 0.8s、识别 0.4s、出台词首字 0.65s，其余是中转网络。
+实测（2026-12-07）：阿里云识别（已开通，Key 在凭据 callcue-dashscope）对方说完→识别完 1.0s、→首字 2.2s、→整句 2.8s；mini 识别：对方说完 → 首字 2.3–2.8s，→ 整句约 3.1s；其中断句等待 0.8s、识别 0.4s、出台词首字 0.65s，其余是中转网络。
 
 ## 注意
 - 默认不录音；文字记录只在勾选时存笔记本 文档\callcue记录\。通话背景存 %LOCALAPPDATA%\callcue\background.txt。
