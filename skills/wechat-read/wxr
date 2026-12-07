@@ -5,6 +5,7 @@
   wxr who                   当前登录账号 / 密钥是否就绪
   wxr unread [--all]        未读会话（默认只私聊；--all 含群聊/公众号）
   wxr recent [N] [--all]    最近 N 个会话（默认 30）
+  （recent / unread / read 加 --json 输出原始数据，给程序用）
   wxr read 名字 [N] [--all]  读某人最近 N 条消息（名字=备注/昵称/微信号/wxid；默认 20）
   wxr search 关键词 [N]      在私聊消息里搜关键词
   wxr keys [--rescan]       扫描/校验数据库密钥（一般自动完成，不用手动跑）
@@ -120,6 +121,8 @@ def main():
             r = run('recent', *(nums[:1]), *args)
         else:
             r = run('unread', *args)
+        if '--json' in a:                                   # 给程序用（比如会话台的微信哨兵）
+            print(json.dumps(r, ensure_ascii=False)); return
         if not r.get('ok'):
             print(r.get('msg')); return
         ss = r['sessions']
@@ -143,6 +146,8 @@ def main():
         nums = [x for x in args[1:] if x.isdigit()]
         extra = ['--all'] if '--all' in a else []
         r = run('read', b64(name), *(nums[:1]), *extra)
+        if '--json' in a:
+            print(json.dumps(r, ensure_ascii=False)); return
         if not r.get('ok'):
             print(r.get('msg'))
             if r.get('candidates'):
