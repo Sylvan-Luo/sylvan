@@ -24,7 +24,10 @@
   boss reply <编号> "答复"                        直接答复组员的请示（你能定的）
   boss escalate <编号> "组长意见"                  转老板（红线事项、拿不准的），附上你的意见
   boss redo <编号> "原因"                         打回组员的完成汇报
-  boss assign <组员> "任务说明"                    给现有组员派活（组员可写名字里的词或 id 前缀）
+  boss assign <组员> "任务说明"                    给现有组员派活（组员可写名字里的词或 id 前缀）；员工正忙时排队，等它这轮做完再看
+  boss queue <组员>                               看这位组员排队中、还没看到的消息
+  boss unqueue <组员> <编号…|all>                  撤回排队中的消息（合并成一条重发用）
+  boss assign <组员> --steer "补充/紧急"           引导（=--urgent）：员工正忙也立刻看到。和它正在做的这件有关的补充、纠错、紧急的事用它
   boss hire --title "员工名" [--effort high] [--cwd ~/目录] "任务说明"   新招员工（新开会话进本组）
   boss rename <组员> "新名字"                     给组员改名（名字写清在干什么，如“外快 · 闲鱼脚本代做”）
   boss fire <组员>                                开除（会话移进回收站，30 天内可恢复）
@@ -78,10 +81,12 @@ def peer(sid, cmd, a):
             print('（交流板还是空的）')
 
 
-LEADER_CMDS = ('team', 'reply', 'escalate', 'redo', 'assign', 'hire', 'fire', 'score', 'mark', 'report', 'rename')
+LEADER_CMDS = ('team', 'reply', 'escalate', 'redo', 'assign', 'hire', 'fire', 'score', 'mark', 'report', 'rename', 'queue', 'unqueue')
 
 
 def leader(sid, cmd, a):
+    flags_bool = {'urgent' for x in a if x in ('--urgent', '--steer')}
+    a = [x for x in a if x not in ('--urgent', '--steer')]
     flags, rest, i = {}, [], 0
     while i < len(a):
         if a[i].startswith('--') and i + 1 < len(a):
@@ -102,6 +107,45 @@ def leader(sid, cmd, a):
         if r.get('error'):
             sys.exit('没成功：' + r['error'])
         print('好了：%s → %s' % (hit[0]['title'][:30], ' '.join(rest[1:])))
+        return
+    if cmd in ('queue', 'unqueue'):
+        if not rest:
+            sys.exit('用法：boss queue <组员>  /  boss unqueue <组员> <编号…|all>')
+        r = api('POST', '/api/company/leader', {'sid': sid, 'op': 'team'})
+        key = rest[0]
+        hit = [m for m in r.get('members', []) if m['sid'].startswith(key) or key in m['title']]
+        if len(hit) != 1:
+            sys.exit('“%s”对上了 %d 个组员，写得更准一点（可用 id 前缀）' % (key, len(hit)))
+        m = hit[0]
+        st = api('GET', '/api/session?id=' + m['sid'])
+        q = [it for it in st.get('items', []) if it.get('queued')]
+        if cmd == 'queue':
+            print('「%s」排队中、还没看到的消息 %d 条：' % (m['title'][:30], len(q)))
+            for it in q:
+                print('  [%s] %s' % (it['id'], (it.get('text') or '').replace('\n', ' ')[:160]))
+            return
+        ids = [it['id'] for it in q] if rest[1:] == ['all'] else [x for x in rest[1:]]
+        n = 0
+        for i in ids:
+            rr = api('POST', '/api/unqueue', {'sid': m['sid'], 'id': int(i) if str(i).isdigit() else i})
+            n += 1 if rr.get('ok') else 0
+        print('撤回了 %d 条（员工还没看到的）' % n)
+        return
+    if cmd == 'assign' and 'urgent' in flags_bool:
+        if len(rest) < 2:
+            sys.exit('用法：boss assign <组员> --urgent "紧急任务"')
+        r = api('POST', '/api/company/leader', {'sid': sid, 'op': 'team'})
+        if r.get('error'):
+            sys.exit('没成功：' + r['error'])
+        key = rest[0]
+        hit = [m for m in r['members'] if m['sid'].startswith(key) or key in m['title']]
+        if len(hit) != 1:
+            sys.exit('“%s”对上了 %d 个组员，写得更准一点（可用 id 前缀）' % (key, len(hit)))
+        text = '（组长派活·紧急，插队处理）\n\n%s\n\n先处理这件，处理完再接着做你手上原来的事。做完 boss done；要拍板的事 boss ask（先到组长）。' % ' '.join(rest[1:])
+        r = api('POST', '/api/send', {'sid': hit[0]['sid'], 'text': text, 'steer': True})
+        if r.get('error'):
+            sys.exit('没成功：' + r['error'])
+        print('好了：已插队发给「%s」（它正在忙也会立刻看到）' % hit[0]['title'][:30])
         return
     b = {'sid': sid, 'op': cmd}
     if cmd in ('reply', 'escalate', 'redo'):
