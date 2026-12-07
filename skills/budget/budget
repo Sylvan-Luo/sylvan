@@ -302,7 +302,8 @@ def alert(d):
     for gn, G in d['groups'].items():
         b = G.get('budget')
         if b is None or (plan and now < plan['until']): continue  # 冲刺期集中花，不按线性节奏报超支
-        if G['ahead'] > max(1.0, 0.3 * b) and due('over:' + gn, 6 * 3600):
+        over = (G['remain'] < 0) if plan else (G['ahead'] > max(1.0, 0.3 * b))  # 冲刺过后只报真超预算
+        if over and due('over:' + gn, 6 * 3600):
             out.append(f"【{gn} 超节奏】预算 {b}%，应花 {G['should']:.1f}%，实际 {G['sinceb']:.1f}%（剩 {G['remain']:.1f}%）。")
     json.dump(st, open(st_f, 'w'))
     if ntc: notice(ntc)

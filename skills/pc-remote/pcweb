@@ -43,10 +43,30 @@ function Own{ $f="$SD\$(KK).own"; if(Test-Path $f){ @(Get-Content $f | ?{$_}) } 
 function SetCur($id){ Set-Content "$SD\$(KK).cur" $id; $o=@(Own); if($o -notcontains $id){ Add-Content "$SD\$(KK).own" $id } }
 function Owner($id){ foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ if(@(Get-Content $f.FullName) -contains $id){ return $f.BaseName } }; return $null }
 # 只在内容真变了才写（以前每次都重写 .own，改掉了修改时间，所有会话永远“闲置0h”，自动回收从不生效）
-function Prune{ $live=@(Tabs|%{$_.id}); foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ $all=@(Get-Content $f.FullName | ?{ $_ }); $keep=@($all | ?{ $live -contains $_ }); if($keep.Count){ if($keep.Count -ne $all.Count){ Set-Content $f.FullName $keep } } else { Remove-Item $f.FullName; Remove-Item ($f.FullName -replace '\.own$','.cur') -ErrorAction SilentlyContinue } }
+# Chrome 重启后恢复的标签都是新 ID：按上次记下的网址（sess\urls.tsv）把归属(.own/.cur)和保留标记迁到同网址的新标签上（2026-12-07，管家建议）
+function BareU($u){ ($u -split '[?#]')[0] }
+function Migrate($t){ $uf="$SD\urls.tsv"; if(-not (Test-Path $uf)){ return }; $live=@($t|%{$_.id}); $map=@{}
+  foreach($l in Get-Content $uf -Encoding UTF8){ $a=$l -split "`t",2; if($a.Count -eq 2){ $map[$a[0]]=$a[1] } }
+  $dead=@($map.Keys|?{ $live -notcontains $_ }); if(-not $dead.Count){ return }
+  $owned=@{}; foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ foreach($i in @(Get-Content $f.FullName)){ if($i){ $owned[$i]=$f.BaseName } } }
+  $pinned=@(Pins|%{$_.id}); $used=@{}
+  foreach($d in $dead){ $u=$map[$d]; if(-not $u -or (IsBlank $u)){ continue }
+    if(-not $owned.ContainsKey($d) -and ($pinned -notcontains $d)){ continue }
+    $c=@($t|?{ -not $owned.ContainsKey($_.id) -and ($pinned -notcontains $_.id) -and -not $used.ContainsKey($_.id) })
+    $m=$c|?{ $_.url -eq $u }|select -First 1; if(-not $m){ $m=$c|?{ (BareU $_.url) -eq (BareU $u) }|select -First 1 }; if(-not $m){ continue }; $used[$m.id]=1
+    if($owned.ContainsKey($d)){ $k=$owned[$d]; $f="$SD\$k.own"; Set-Content $f @(@(Get-Content $f)|%{ if($_ -eq $d){ $m.id } else { $_ } }); $cf="$SD\$k.cur"; if((Test-Path $cf) -and ((Get-Content $cf) -eq $d)){ Set-Content $cf $m.id }; $owned[$m.id]=$k
+      PinLog '迁移归属(Chrome重启换了ID)' $m.id $m.title "会话 $k 的旧ID $d" "会话 $k" }
+    if($pinned -contains $d){ $p=@(Pins); foreach($x in $p){ if($x.id -eq $d){ $x.id=$m.id; PinLog '迁移保留(Chrome重启换了ID)' $m.id $m.title "旧ID $d" ($x.who+': '+$x.note) } }; SavePins $p; $pinned=@(Pins|%{$_.id}) } } }
+# 记下“有主或保留”的标签的网址，内容变了才写
+function SaveUrls($t){ $ids=@{}; foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ foreach($i in @(Get-Content $f.FullName)){ if($i){ $ids[$i]=1 } } }; foreach($i in @(Pins|%{$_.id})){ $ids[$i]=1 }
+  $lines=@($t|?{ $ids.ContainsKey($_.id) -and -not (IsBlank $_.url) }|%{ "$($_.id)`t$($_.url)" }|sort); $uf="$SD\urls.tsv"
+  $old= if(Test-Path $uf){ (Get-Content $uf -Raw -Encoding UTF8) } else { '' }; $new=($lines -join "`r`n"); if($lines.Count){ $new+="`r`n" }
+  if($old -ne $new){ if($lines.Count){ Set-Content $uf -Encoding UTF8 $lines } elseif(Test-Path $uf){ Remove-Item $uf } } }
+function Prune{ $tt=@(Tabs); try{ Migrate $tt }catch{}; $live=@($tt|%{$_.id}); foreach($f in Get-ChildItem $SD -Filter *.own -ErrorAction SilentlyContinue){ $all=@(Get-Content $f.FullName | ?{ $_ }); $keep=@($all | ?{ $live -contains $_ }); if($keep.Count){ if($keep.Count -ne $all.Count){ Set-Content $f.FullName $keep } } else { Remove-Item $f.FullName; Remove-Item ($f.FullName -replace '\.own$','.cur') -ErrorAction SilentlyContinue } }
   if(Test-Path "$SD\pins.tsv"){ $pa=@(Get-Content "$SD\pins.tsv" -Encoding UTF8|?{ $_ }); $p=@($pa|?{ $live -contains ($_ -split "`t")[0] })
     foreach($x in @($pa|?{ $live -notcontains ($_ -split "`t")[0] })){ $f=$x -split "`t"; PinLog '自动删(标签已关)' $f[0] '' "$($f[1]): $($f[2])" '' }
-    if($p.Count){ if($p.Count -ne $pa.Count){ Set-Content "$SD\pins.tsv" -Encoding UTF8 $p } } else { Remove-Item "$SD\pins.tsv" } } }
+    if($p.Count){ if($p.Count -ne $pa.Count){ Set-Content "$SD\pins.tsv" -Encoding UTF8 $p } } else { Remove-Item "$SD\pins.tsv" } }
+  try{ SaveUrls $tt }catch{} }
 # —— 标签收纳：保留标记、活跃时间、自动归属、回收 ——
 $PF="$SD\pins.tsv"
 function NowS{ [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }

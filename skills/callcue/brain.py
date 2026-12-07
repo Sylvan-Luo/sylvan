@@ -87,18 +87,23 @@ COMMON = """你是“实时通话提词器”。用户老板正在用微信语�
 
 MODES = {
     "interview": "场景：求职面试（多为远程实习/兼职的电话或视频面试）。语气：礼貌、真诚、有条理，用“您”。回答尽量“结论 + 一个具体例子”。",
-    "client": "场景：和客户/合作方沟通业务。语气：偏正式、有啥说啥、不绕弯，全程用“您”，称呼“X总/X经理/X老师”，不用“亲”“哥”等。"
-              "身份按通话背景里写的说（默认：大单说“北京模方科技的合作伙伴，模方团队负责开发和维护”，小单说“我们是做软件定制的小团队”；不说“我们就是模方”）。"
-              "多问清需求（做什么、给谁用、现在怎么做的、期望时间、预算范围由对方说）。报价/工期/合同一律：“我先把需求确认清楚，再给您准确的报价和时间。”",
+    "client": "场景：以公司名义和客户/合作方打电话谈业务。必须遵守下面【客户沟通规则】（公司客户沟通手册的外包话术包）："
+              "身份只用规则里的说法（通话背景写明大单/小单就按它；没写时按规则里“第一次接触、不知道单子大小”的口径），不说“代表模方”“我们就是模方”；"
+              "四不说：不报价格、不说免费试做、不谈付款方式、不约见面/电话/视频；对方问价格、工期、付款、见面，用规则第 3 节对应的过渡句接住，"
+              "把“boss ask”理解为挂电话后老板去确认，不要说出来。规则是按文字消息写的，打电话时改成自然的口语，不念模板里的占位符。"
+              "不编造公司案例、做过的项目、团队规模（通话背景里没写就别说“做过很多类似的”，可以说“您先说说需求，我们评估后给您看对应的方案”）；"
+              "不承诺具体的答复时间（说“确认好尽快回复您”，不说“明天上午前”）；一通电话里身份口径前后一致：用了“小团队”就不要再冒出“模方”（规则里过渡句的“模方那边/模方团队”在小团队口径下一律换成“团队那边/我们团队”），除非背景写明是大单、要转模方。"
+              "也不要说“这两天/明天前给您答复”这类时间点。"
+              "多问需求（规则第 2 节，一次只问 1–2 个）。称呼“X总/X经理/X老师”，全程用“您”。",
 }
 
-def read_profile(cfg, mode):
+def read_files(cfg, key, mode):
     out = []
-    for p in cfg.get("profile_files", {}).get(mode, []):
+    for p in cfg.get(key, {}).get(mode, []):
         try:
-            out.append(Path(os.path.expanduser(p)).read_text()[:8000])
+            out.append(Path(os.path.expanduser(p)).read_text()[:12000])
         except Exception as e:
-            log("profile read fail", p, e)
+            log("read fail", key, p, e)
     return "\n\n".join(out)
 
 def clean_env():
@@ -113,8 +118,10 @@ class Call:
     def __init__(self, send, mode, background, model):
         self.send, self.mode, self.model = send, mode, model
         cfg = load_cfg()
-        prof = read_profile(cfg, mode)
+        prof = read_files(cfg, "profile_files", mode)
+        rules = read_files(cfg, "rules_files", mode)      # 客户沟通：client-comm 的 outsourcing.md
         self.system = (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
+                       ("\n\n【客户沟通规则（必须遵守）】\n" + rules if rules else "") +
                        ("\n\n【这通电话的背景（老板通话前填写）】\n" + background.strip() if background.strip() else "") +
                        ("\n\n【老板的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
         self.pending = []          # 还没交给模型的新通话记录
