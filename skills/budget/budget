@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""budget —— Claude 每周额度预算：按组看本周期（上次 7 天重置以来）消耗、对比预算。
+
+用法：
+  budget                 全公司：各组已用/预算/剩余、按时间均匀花应有进度（领先/落后）
+  budget <组名>           单组：各员工（会话）明细
+  budget --json          JSON 输出（总控台加栏用）
+  budget set 组=百分比 ... [--reserve 8]   重新定预算（各组到重置前可用的“占 7 天额度百分比”）
+  budget day [YYYY-MM-DD] [组名]   某天（北京日期，默认今天）各组/员工用量，组长写日报用
+  budget alert           给哨兵 cui-watch check 用：只在 新周期 / 每天一次例行 / 某组明显超支 / 照现速撑不到重置 时打印
+
+原理：从 ~/.claude/projects/**.jsonl 的 assistant usage 按 Opus 价格加权（相对值）累加，
+按会话台侧栏文件夹归组（子 agent 算到父会话），再按 rate.json 的 seven_day.used 等比换算成“占 7 天额度的 %”。
+增量扫描：只读上次之后新增的字节（缓存 ~/.cache/budget/scan.json）。近似值，不是官方计量。
+"""
+import json, os, sys, time, glob, re, subprocess, calendar
+
+HOME = os.path.expanduser('~')
+RUN = f'{HOME}/claude-ui/run'
+RATE = f'{RUN}/rate.json'
+GROUPS = f'{RUN}/company/groups.json'
+BUDGET = f'{RUN}/company/budget.json'
+CACHE = f'{HOME}/.cache/budget/scan.json'
+PROJ = f'{HOME}/.claude/projects'
+WEEK = 7 * 86400
+UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+
+# 每百万 token 的相对价格（只用于加权，绝对值无意义）
+PRICE = {'opus': (5, 25), 'fable': (5, 25), 'sonnet': (3, 15), 'haiku': (1, 5)}
+
+
+def weight(model, u):
+    m = (model or '').lower()
+    pi, po = next((v for k, v in PRICE.items() if k in m), PRICE['opus'])
+    cc = u.get('cache_creation') or {}
+    c1h = cc.get('ephemeral_1h_input_tokens'); c5m = cc.get('ephemeral_5m_input_tokens')
+    if c1h is None and c5m is None:
+        c5m, c1h = u.get('cache_creation_input_tokens', 0), 0
+    return (pi * (u.get('input_tokens', 0) + 2 * (c1h or 0) + 1.25 * (c5m or 0)
+                  + 0.1 * u.get('cache_read_input_tokens', 0)) + po * u.get('output_tokens', 0)) / 1e6
+
+
+def scan():
+    try:
+        cache = json.load(open(CACHE))
+    except Exception:
+        cache = {'files': {}}
+    files = cache['files']
+    horizon = time.time() - 15 * 86400
+    for path in glob.glob(f'{PROJ}/*/*.jsonl') + glob.glob(f'{PROJ}/*/*/subagents/**/*.jsonl', recursive=True):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if st.st_mtime < horizon:
+            continue
+        rel = os.path.relpath(path, PROJ).split(os.sep)
+        sid = rel[1][:-6] if len(rel) == 2 else rel[1]
+        f = files.get(path)
+        if not f or st.st_size < f['off']:
+            f = files[path] = {'sid': sid, 'off': 0, 'b': {}, 'ids': []}
+        if st.st_size == f['off']:
+            continue
+        seen = set(f['ids'])
+        with open(path, 'rb') as fh:
+            fh.seek(f['off'])
+            data = fh.read()
+        end = data.rfind(b'\n') + 1
+        for line in data[:end].split(b'\n'):
+            if b'"usage"' not in line or b'"assistant"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+                msg = d['message']; u = msg['usage']
+            except Exception:
+                continue
+            key = (msg.get('id') or '') + (d.get('requestId') or '')
+            if key and key in seen:
+                continue
+            seen.add(key)
+            f['ids'].append(key)
+            ts = d.get('timestamp', '')
+            try:
+                t = calendar.timegm(time.strptime(ts[:19], '%Y-%m-%dT%H:%M:%S'))
+            except Exception:
+                t = st.st_mtime
+            h = str(int(t // 3600 * 3600))
+            f['b'][h] = f['b'].get(h, 0) + weight(msg.get('model'), u)
+        f['ids'] = f['ids'][-200:]
+        f['off'] += end
+    for p in [p for p, f in files.items() if not os.path.exists(p)]:
+        del files[p]
+    for f in files.values():
+        f['b'] = {h: v for h, v in f['b'].items() if int(h) >= horizon}
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    tmp = CACHE + '.tmp'
+    json.dump(cache, open(tmp, 'w'))
+    os.replace(tmp, CACHE)
+    return files
+
+
+def sessions():
+    try:
+        out = subprocess.run(['curl', '-s', '--max-time', '5', '--unix-socket', f'{RUN}/ui.sock', '-H', 'Host: 127.0.0.1:18765',
+                              '-H', 'X-CUI: 1', 'http://x/api/sessions'], capture_output=True, text=True).stdout
+        return {s['id']: s for s in json.loads(out)['sessions']}
+    except Exception:
+        return {}
+
+
+def bj_day_start(day):
+    return calendar.timegm(time.strptime(day, '%Y-%m-%d')) - 8 * 3600
+
+
+def collect(day=None):
+    rate = json.load(open(RATE))
+    g = json.load(open(GROUPS))
+    fname = {v: k for k, v in g['folders'].items()}
+    leaders = {v: k for k, v in g['leaders'].items()}
+    sess = sessions()
+    files = scan()
+    now = time.time()
+    reset = rate['seven_day']['reset']
+    start = reset - WEEK
+    try:
+        bud = json.load(open(BUDGET))
+        if bud.get('reset') != reset:
+            bud = None
+    except Exception:
+        bud = None
+    bstart = bud['set_at'] if bud else start
+    d0 = bj_day_start(day or time.strftime('%Y-%m-%d', time.gmtime(now + 8 * 3600)))
+    per = {}  # sid -> {cycle, since_budget, h5, h24, h3, day}
+    for f in files.values():
+        r = per.setdefault(f['sid'], {'cycle': 0, 'sinceb': 0, 'h5': 0, 'h24': 0, 'h3': 0, 'day': 0})
+        for h, v in f['b'].items():
+            t = int(h)
+            if t >= start: r['cycle'] += v
+            if t >= bstart: r['sinceb'] += v
+            if t >= now - 5 * 3600: r['h5'] += v
+            if t >= now - 86400: r['h24'] += v
+            if t >= now - 3 * 3600: r['h3'] += v
+            if d0 <= t < d0 + 86400: r['day'] += v
+    total = sum(r['cycle'] for r in per.values()) or 1
+    used7 = rate['seven_day']['used'] * 100
+    k = used7 / total  # 加权单位 → 占 7 天额度的 %
+
+    def grp(sid):
+        if sid in leaders: return leaders[sid]
+        s = sess.get(sid)
+        if s and s.get('folder') in fname: return fname[s['folder']]
+        return '未分组' if s else '其他（已删/命令窗口/测试）'
+
+    groups = {}
+    for sid, r in per.items():
+        if r['cycle'] <= 0 and r['h24'] <= 0 and r['day'] <= 0: continue
+        gn = grp(sid)
+        G = groups.setdefault(gn, {'used': 0, 'sinceb': 0, 'h5': 0, 'h24': 0, 'h3': 0, 'day': 0, 'members': []})
+        s = sess.get(sid, {})
+        m = {'sid': sid[:8], 'title': s.get('title') or '', 'used': r['cycle'] * k, 'sinceb': r['sinceb'] * k,
+             'h24': r['h24'] * k, 'h5': r['h5'] * k, 'h3': r['h3'] * k, 'day': r['day'] * k}
+        G['members'].append(m)
+        for x in ('used', 'sinceb', 'h5', 'h24', 'h3', 'day'): G[x] += m[x]
+    left = max(0.0, 100 - used7)
+    frac = min(1.0, max(0.0, (now - bstart) / max(1, reset - bstart)))
+    for gn, G in groups.items():
+        G['members'].sort(key=lambda m: -m['used'])
+        b = (bud or {}).get('groups', {}).get(gn)
+        if b is not None:
+            G['budget'] = b
+            G['should'] = b * frac
+            G['remain'] = b - G['sinceb']
+            G['ahead'] = G['sinceb'] - G['should']  # >0 花快了
+    h5_units = sum(r['h5'] for r in per.values())
+    hl = max(0.0, (reset - now) / 3600)
+    r3 = sum(r['h3'] for r in per.values()) * k / 3
+    r24 = sum(r['h24'] for r in per.values()) * k / 24
+    src = 'token 估算'
+    # 用 rate.json 的真实变化校准（budget alert 每 30 分钟记一笔到 hist.jsonl）
+    hist_f = os.path.expanduser('~/.cache/budget/hist.jsonl')
+    try:
+        hist = [json.loads(l) for l in open(hist_f)]
+    except Exception:
+        hist = []
+    hist = [h for h in hist if h.get('reset') == reset]
+    for hrs, name in ((3, 'r3'), (24, 'r24')):
+        old = [h for h in hist if now - h['t'] >= hrs * 3600 * 0.8]
+        if old:
+            h0 = old[-1]; dt = (now - h0['t']) / 3600
+            val = (used7 - h0['used']) / dt
+            if name == 'r3': r3 = val; src = 'rate.json 实测'
+            else: r24 = val
+    return {'now': int(now), 'reset': reset, 'cycle_start': start, 'hours_left': round((reset - now) / 3600, 1),
+            'used_pct': round(used7, 1), 'left_pct': round(left, 1),
+            'five_hour': rate['five_hour'], 'h5_est_pct_of_week': round(h5_units * k, 1),
+            'budget_set_at': bud['set_at'] if bud else None, 'reserve': (bud or {}).get('reserve'),
+            'elapsed_frac': round(frac, 3), 'rate3h': round(r3, 2), 'rate_src': src, 'rate24h': round(r24, 2),
+            'proj3h': round(used7 + r3 * hl, 1), 'proj24h': round(used7 + r24 * hl, 1),
+            'day': time.strftime('%Y-%m-%d', time.gmtime(d0 + 8 * 3600)), 'groups': groups}
+
+
+def fmt_t(t):
+    return time.strftime('%m-%d %H:%M', time.localtime(t))
+
+
+def show(d, only=None):
+    f5 = d['five_hour']
+    print(f"7 天额度：已用 {d['used_pct']}%  剩 {d['left_pct']}%  重置 {fmt_t(d['reset'])}（多伦多时间，还有 {d['hours_left']} 小时）"
+          f"  | 5 小时窗口：已用 {f5['used']*100:.0f}% 重置 {fmt_t(f5['reset'])}")
+    if d['budget_set_at']:
+        print(f"预算定于 {fmt_t(d['budget_set_at'])}，应急保留 {d['reserve']}%；按时间均匀花，到现在应花掉各组预算的 {d['elapsed_frac']*100:.0f}%")
+    else:
+        print('本周期还没定预算（budget set 组=百分比 ...）')
+    print('单位：占 7 天额度的 %（按 token 加权估算）\n')
+    gs = sorted(d['groups'].items(), key=lambda x: -x[1]['used'])
+    if only:
+        gs = [x for x in gs if only in x[0]]
+        if not gs:
+            print('没有这个组：', only); return
+    print(f"{'组':<14}{'本周期已用':>9}{'近24h':>7}{'近5h':>7}{'预算':>7}{'预算后已花':>9}{'应花':>7}{'剩余':>7}  节奏")
+    for gn, G in gs:
+        b = G.get('budget')
+        pace = ''
+        if b is not None:
+            a = G['ahead']
+            pace = '正常' if abs(a) < max(1.0, 0.15 * b) else (f'花快了 {a:+.1f}' if a > 0 else f'落后 {a:+.1f}（可多做）')
+        bs = lambda x: f"{x:7.1f}" if x is not None else '      -'
+        print(f"{gn:<14}{G['used']:9.1f}{G['h24']:7.1f}{G['h5']:7.1f}{bs(b)}{G['sinceb']:9.1f}{bs(G.get('should'))}{bs(G.get('remain'))}  {pace}")
+        if only:
+            for m in G['members']:
+                print(f"    {m['sid']} {m['title'][:30]:<30} 周期 {m['used']:5.1f}  24h {m['h24']:4.1f}  5h {m['h5']:4.1f}")
+
+
+NOTICE_HDR = '## 通知（budget alert 自动写；peer 不通时由组长转发）'
+
+
+def notice(lines):
+    p = os.path.join(RUN, 'company', 'budget.md')
+    try: txt = open(p).read()
+    except Exception: return
+    if NOTICE_HDR not in txt:
+        txt = txt.rstrip('\n') + '\n\n' + NOTICE_HDR + '\n'
+    head, tail = txt.split(NOTICE_HDR, 1)
+    old = [l for l in tail.strip('\n').split('\n') if l.startswith('- ')]
+    stamp = time.strftime('%m-%d %H:%M', time.gmtime(time.time() + 8 * 3600)) + ' 北京'
+    new = ['- [%s] %s' % (stamp, l) for l in lines]
+    open(p, 'w').write(head + NOTICE_HDR + '\n' + '\n'.join((new + old)[:15]) + '\n')
+
+
+def extra_split(d, extra):
+    gs = {gn: G.get('budget', 0) for gn, G in d['groups'].items() if G.get('budget')}
+    tot = sum(gs.values()) or 1
+    return '、'.join(f'{gn} +{extra * b / tot:.1f}%' for gn, b in sorted(gs.items(), key=lambda x: -x[1]))
+
+
+def alert(d):
+    try:
+        with open(os.path.expanduser('~/.cache/budget/hist.jsonl'), 'a') as fh:
+            fh.write(json.dumps({'t': d['now'], 'used': d['used_pct'], 'h5': d['five_hour']['used'] * 100, 'reset': d['reset']}) + '\n')
+    except Exception:
+        pass
+    st_f = os.path.expanduser('~/.cache/budget/alert.json')
+    try: st = json.load(open(st_f))
+    except Exception: st = {}
+    now = d['now']; out = []; ntc = []
+    def due(key, gap):
+        if now - st.get(key, 0) >= gap:
+            st[key] = now; return True
+        return False
+    try: bud = json.load(open(BUDGET))
+    except Exception: bud = {}
+    if bud.get('reset') != d['reset'] and due('newcycle:%d' % d['reset'], 10 ** 9):
+        out.append(f"【新周期】7 天额度已重置（下次 {fmt_t(d['reset'])}），已用 {d['used_pct']}%：重算预算、更新 budget.md、通知各组长。")
+    day = time.strftime('%Y-%m-%d', time.gmtime(now + 8 * 3600))
+    if time.gmtime(now + 8 * 3600).tm_hour >= 9 and st.get('daily') != day:
+        st['daily'] = day
+        out.append(f"【每日复查 {day}】已用 {d['used_pct']}%，剩 {d['left_pct']}%，{d['hours_left']} 小时后重置：跑 budget 看各组节奏，偏差大就调预算并告诉组长。")
+    target = 95.0
+    lo = max(d['proj3h'], d['proj24h']); hi = d['proj3h']
+    f5 = d['five_hour']['used'] * 100
+    if d['hours_left'] > 3 and lo < 90 and due('low', 3 * 3600):
+        extra = target - lo
+        m = (f"照现在的速度重置时只用到约 {lo:.0f}%（目标 95%），还能多花约 {extra:.0f}%：请各组加活、多开员工，"
+             f"优先能带来收入的（获客、样品、打磨产品）。参考：{extra_split(d, extra)}。大活错开时段，别同时开大并发。")
+        out.append('【加活】' + m); ntc.append('【加活】' + m)
+    if hi > 100 and d['hours_left'] > 2 and due('high', 3 * 3600):
+        m = (f"近 3 小时约 {d['rate3h']:.1f}%/小时（{d['rate_src']}），照这个速度重置前会用到约 {hi:.0f}%（会断供），可均匀花的约 "
+             f"{max(0, target - d['used_pct']) / max(1, d['hours_left']):.2f}%/小时。请各组放慢：先保在岗监控和老板交代的活，暂停低价值调研、放宽巡检间隔。")
+        out.append('【放慢】' + m); ntc.append('【放慢】' + m)
+    if f5 > 85 and due('h5', 2 * 3600):
+        m = f"5 小时窗口已用 {f5:.0f}%（{fmt_t(d['five_hour']['reset'])} 重置）：重置前别开新的大活（workflow/多 agent/大扫描）。"
+        out.append('【5 小时窗口】' + m); ntc.append('【5 小时窗口】' + m)
+    for gn, G in d['groups'].items():
+        b = G.get('budget')
+        if b is None: continue
+        if G['ahead'] > max(1.0, 0.3 * b) and due('over:' + gn, 6 * 3600):
+            out.append(f"【{gn} 超节奏】预算 {b}%，应花 {G['should']:.1f}%，实际 {G['sinceb']:.1f}%（剩 {G['remain']:.1f}%）。")
+    json.dump(st, open(st_f, 'w'))
+    if ntc: notice(ntc)
+    if out:
+        if ntc: out.append('（上面的【加活/放慢/5 小时窗口】已写进 budget.md「通知」一节；用 boss fyi 告诉组长「组长 · 后勤组」转发各组。）')
+        print('\n'.join(out))
+
+
+def show_day(d, only=None):
+    print(f"{d['day']}（北京日期）各组用量，单位：占 7 天额度的 %")
+    gs = sorted(d['groups'].items(), key=lambda x: -x[1]['day'])
+    if only: gs = [x for x in gs if only in x[0]]
+    tot = sum(G['day'] for _, G in d['groups'].items())
+    print(f"全公司 {tot:.1f}%")
+    for gn, G in gs:
+        if G['day'] < 0.05 and not only: continue
+        b = G.get('budget')
+        print(f"  {gn:<12} {G['day']:5.1f}%" + (f"   （本周期预算 {b}%，预算后已花 {G['sinceb']:.1f}%）" if b else ''))
+        if only:
+            for m in sorted(G['members'], key=lambda m: -m['day']):
+                if m['day'] >= 0.05: print(f"      {m['sid']} {m['title'][:30]:<30} {m['day']:5.2f}%")
+
+
+def main():
+    a = sys.argv[1:]
+    if a and a[0] in ('-h', '--help'):
+        print(__doc__); return
+    if a and a[0] == 'set':
+        rate = json.load(open(RATE))
+        d = collect()
+        reserve = 8.0
+        gb = {}
+        it = iter(a[1:])
+        for x in it:
+            if x == '--reserve': reserve = float(next(it)); continue
+            n, v = x.split('=', 1); gb[n] = float(v)
+        bud = {'reset': rate['seven_day']['reset'], 'set_at': int(time.time() // 3600 * 3600), 'used_at_set': d['used_pct'],
+               'left_at_set': d['left_pct'], 'reserve': reserve, 'groups': gb}
+        json.dump(bud, open(BUDGET, 'w'), ensure_ascii=False, indent=1)
+        print('已写', BUDGET, '合计', sum(gb.values()), '+ 应急', reserve, '/ 剩余', d['left_pct'])
+        return
+    if a and a[0] == 'day':
+        rest = a[1:]
+        day = rest.pop(0) if rest and re.match(r'^\d{4}-\d{2}-\d{2}$', rest[0]) else None
+        d = collect(day)
+        if '--json' in rest:
+            print(json.dumps({'day': d['day'], 'groups': {g: {'day': round(G['day'], 2), 'members': [{k: m[k] for k in ('sid', 'title', 'day')} for m in G['members'] if m['day'] > 0]} for g, G in d['groups'].items()}}, ensure_ascii=False, indent=1))
+        else:
+            show_day(d, next((x for x in rest if x != '--json'), None))
+        return
+    d = collect()
+    if a and a[0] == 'alert':
+        alert(d); return
+    if '--json' in a:
+        print(json.dumps(d, ensure_ascii=False, indent=1)); return
+    show(d, a[0] if a else None)
+
+
+if __name__ == '__main__':
+    main()
