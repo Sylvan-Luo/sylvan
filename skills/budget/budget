@@ -9,6 +9,8 @@
   budget day [YYYY-MM-DD] [组名]   某天（北京日期，默认今天）各组/员工用量，组长写日报用
   budget tell "【类别】消息" [组名...] [--force] [--dry 演练不发]   经会话台 /api/send 直发各组长（默认除后勤外全部）；同类 3 小时最多一次，自动记进 budget.md「通知」
   budget adj 组名 +数 [--from 机动池|应急] "原因"   给某组追加预算（从机动池或应急扣；不重置进度），记进 budget.md「调配记录」
+  budget daymd          把今天（北京）各组用量写进 budget.md 顶部「今日用量与产出」一节（产出栏留给组长填）
+  budget dayend 日期 HH:MM   哨兵用：到点（北京）刷新 daymd 并 budget tell 各组长一次今日用量+收尾提醒，之后不再发；不打印（不叫醒）
   budget alert           给哨兵 cui-watch check 用：只在 新周期 / 每天一次例行 / 某组明显超支 / 照现速撑不到重置 时打印
 
 原理：从 ~/.claude/projects/**.jsonl 的 assistant usage 按 Opus 价格加权（相对值）累加，
@@ -280,7 +282,7 @@ def alert(d):
     target = 95.0
     lo = max(d['proj3h'], d['proj24h']); hi = d['proj3h']
     f5 = d['five_hour']['used'] * 100
-    if d['hours_left'] > 3 and lo < 90 and due('low', 3 * 3600):
+    if d['hours_left'] > 3 and lo < 85 and due('low', 3 * 3600):
         extra = target - lo
         m = (f"照现在的速度重置时只用到约 {lo:.0f}%（目标 95%），还能多花约 {extra:.0f}%：请各组加活、多开员工，"
              f"优先能带来收入的（获客、样品、打磨产品）。参考：{extra_split(d, extra)}。大活错开时段，别同时开大并发。")
@@ -369,6 +371,52 @@ def adj(a):
     print(line)
 
 
+DAY_HDR = '## 今日（%s）用量与产出'
+
+
+def daymd(d):
+    p = os.path.join(RUN, 'company', 'budget.md'); txt = open(p).read()
+    H = DAY_HDR % d['day'][5:]
+    fill = {}
+    if H in txt:  # 保留组长已填的产出
+        sec = txt.split(H, 1)[1].split('\n## ', 1)[0]
+        for l in sec.split('\n'):
+            c = [x.strip() for x in l.strip().strip('|').split('|')]
+            if len(c) == 3 and c[0] not in ('组', '---', '全公司'): fill[c[0]] = c[2]
+        a = txt.index(H); b = txt.find('\n## ', a + len(H))
+        txt = txt[:a] + txt[b + 1:] if b >= 0 else txt[:a]
+    stamp = time.strftime('%H:%M', time.gmtime(time.time() + 8 * 3600))
+    tot = sum(G['day'] for G in d['groups'].values())
+    rows = [f"| {gn} | {G['day']:.1f} | {fill.get(gn, '（组长 23:00 填）')} |" for gn, G in sorted(d['groups'].items(), key=lambda x: -x[1]['day']) if G['day'] >= 0.05]
+    sec = (f"{H}\n\n截至北京 {stamp}（`budget day` 自动刷新），单位：占 7 天额度的 %。老板要求：额度集中花在 18:00 前；"
+           f"18:00 后全公司只留约 7% 给巡检、日报、考核 + 5% 保底。\n\n| 组 | 今日用量 | 换来了什么产出 |\n|---|---:|---|\n"
+           + '\n'.join(rows) + f"\n| 全公司 | {tot:.1f} | |\n\n")
+    i = txt.find('\n## ') + 1
+    txt = txt[:i] + sec + txt[i:]
+    open(p, 'w').write(txt)
+    return tot
+
+
+def dayend(day, hhmm):
+    now_bj = time.gmtime(time.time() + 8 * 3600)
+    if time.strftime('%Y-%m-%d', now_bj) != day or time.strftime('%H:%M', now_bj) < hhmm: return
+    st_f = os.path.expanduser('~/.cache/budget/alert.json')
+    try: st = json.load(open(st_f))
+    except Exception: st = {}
+    if st.get('dayend:' + day): return
+    st['dayend:' + day] = int(time.time()); json.dump(st, open(st_f, 'w'))
+    d = collect()
+    tot = daymd(d)
+    parts = '、'.join(f"{gn} {G['day']:.1f}" for gn, G in sorted(d['groups'].items(), key=lambda x: -x[1]['day']) if G['day'] >= 0.05)
+    msg = (f"【今日收尾】北京 {hhmm}：今天（{day[5:]}）全公司已用约 {tot:.1f}% 周额度（{parts}），7 天额度已用 {d['used_pct']}%。"
+           f"老板要求：18:00 后全公司只留约 7% 给巡检、22:30 日报、23:00 考核 + 5% 保底——请各组 18:00 后只收尾和必要巡检，不开新大活。"
+           f"23:00 考核时请在 ~/claude-ui/run/company/budget.md 顶部「今日用量与产出」表里填本组“换来了什么产出”。")
+    with open(os.devnull, 'w') as dn:
+        so = sys.stdout; sys.stdout = dn
+        try: tell(msg, ['--force'])
+        finally: sys.stdout = so
+
+
 def main():
     a = sys.argv[1:]
     if a and a[0] in ('-h', '--help'):
@@ -387,6 +435,10 @@ def main():
         json.dump(bud, open(BUDGET, 'w'), ensure_ascii=False, indent=1)
         print('已写', BUDGET, '合计', sum(gb.values()), '+ 应急', reserve, '/ 剩余', d['left_pct'])
         return
+    if a and a[0] == 'daymd':
+        print('全公司今日', round(daymd(collect()), 1)); return
+    if a and a[0] == 'dayend':
+        dayend(a[1], a[2]); return
     if a and a[0] == 'adj':
         adj([x for x in a[1:] if x != '--from']); return
     if a and a[0] == 'tell':
