@@ -18,6 +18,7 @@
 # 标签收纳（2026-12-06，详见 browser-tidy 技能）：
 #   pcweb done               本会话用完浏览器了：关掉本会话所有没标记保留的标签
 #   pcweb pin [序号|ID前缀] [备注] [--user]   标记保留（默认当前标签；--user 表示用户要留）；pcweb unpin [序号|ID前缀]；pcweb pins
+#   pcweb front                     把本会话当前标签调到前台（请老板登录/扫码前用）
 #   pcweb tidy [--unowned] [--dry]   立即回收：闲置超过 PCWEB_IDLE_H（默认 3）小时的会话的标签、空白页；--unowned 连无主标签也关
 #   自动：每次调用顺带（10 分钟最多一次）回收闲置会话的标签；点链接弹出的新标签自动归开它的会话；
 #   pcweb new 时本会话未保留的标签超过 PCWEB_MAX（默认 3）个就关最旧的；会话结束时 SessionEnd 钩子自动 done。
@@ -123,6 +124,7 @@ case $cmd in
 try{Tabs|Out-Null;'专用 Chrome 已在运行'}catch{Start-Process \$exe -ArgumentList '--remote-debugging-port=9222','--remote-debugging-address=127.0.0.1',\"\`\"--user-data-dir=\$p\\Profile\`\"\",'--no-first-run','--no-default-browser-check','--disable-features=CalculateNativeWinOcclusion','--disable-backgrounding-occluded-windows',\$($(dec "$U")); \$ok=\$false; 1..15|%{ if(-not \$ok){ Start-Sleep 1; try{Tabs|Out-Null; \$ok=\$true}catch{} } }; if(-not \$ok){throw '启动后 9222 端口没有响应'}; '已启动专用 Chrome'}" ;;
   close) run '$t=Pick -NoCreate; $o=Owner $t.id; if($o -and $o -ne (KK) -and -not $env:PCWEB_ID -and -not $env:PCWEB_TAB){ throw "这个标签属于别的会话（$o），不关" }
 Invoke-WebRequest -UseBasicParsing ("http://127.0.0.1:9222/json/close/"+$t.id)|Out-Null; Start-Sleep -m 300; Prune; "closed "+$t.title' ;;
+  front) run '$t=Pick -NoCreate; Cdp $t "Page.bringToFront" @{} | Out-Null; "已调到前台：" + $t.title + "  " + $t.url' ;;   # 需要老板操作（登录/扫码）的页面先调到前台
   tabs) run 'Prune; $me=KK; $i=0; $pins=@(Pins); Tabs | % { $id=$_.id; $o=Owner $id; $tag= if($o -eq $me){"★本会话"} elseif($o){"会话 $o 闲置$(IdleH $o)h"} else {"无主"}; $p=$pins|?{$_.id -eq $id}|select -First 1; $pt= if($p){" 📌保留($($p.who)$(if($p.note){": "+$p.note}))"}else{""}; "[$i] {$($id.Substring(0,8))} [$tag]$pt $($_.title)  $($_.url)"; $i++ }' ;;
   mine) run 'Prune; $me=KK; $cur=if(Test-Path "$SD\$me.cur"){Get-Content "$SD\$me.cur"}; $o=@(Own); $n=0; Tabs | ?{ $o -contains $_.id } | % { $n++; $c= if($_.id -eq $cur){"（当前）"}else{""}; "{$($_.id.Substring(0,8))}$c $($_.title)  $($_.url)" }; if(-not $n){"本会话还没有标签"}' ;;
   adopt) run "\$q=$(dec "$1"); Prune; \$t=@(Tabs); \$m= if(\$q -match '^\d+\$'){ \$t[[int]\$q] } else { \$t|?{\$_.id -like (\$q+'*')}|select -First 1 }

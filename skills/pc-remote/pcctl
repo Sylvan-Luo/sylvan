@@ -7,10 +7,16 @@
 #   pcctl scroll N                  滚轮（正数向上，负数向下，单位格）
 #   pcctl type '文字'               经剪贴板粘贴（支持中文）
 #   pcctl key '^l'                  SendKeys 语法：^=Ctrl %=Alt +=Shift {ENTER} {TAB} {ESC}
-#   pcctl lock [秒=300] / pcctl unlock   连续多步操作（截图→点击→输入）前先占住鼠标键盘，做完释放
+#   pcctl lock [秒=300] / pcctl unlock   连续多步操作（截图→点击→输入）前先占住鼠标键盘，做完释放（释放时把焦点还给老板）
+#   pcctl held                      本会话是否正占着鼠标键盘（退出码 0=是），给 wx 等工具用
+#   pcctl guard [status|log|off|on]  笔记本上的前台守护（专用 Chrome 不许抢前台/挡窗口；到期还焦点）
 # 多会话排队（2026-12-06）：鼠标键盘只有一套，同一时间只让一个会话用。每条命令自动排队；
 #   连贯的多步操作要先 pcctl lock，否则中间可能被别的会话插进来。锁超时自动失效，不会永久卡住。
+# 不打扰老板（2026-12-07）：一段前台操作开始前，等老板键鼠停手 PCCTL_IDLE（默认 3）秒（最多等 PCCTL_IDLE_MAX=90 秒），
+#   记下他当时的前台窗口；unlock 时（或单条命令做完 PCCTL_LEASE=15 秒后由守护进程）把焦点还回去。
+#   单条命令做完锁再保留 15 秒给同一会话接着用（别的会话最多多等 15 秒）。shot 只读，不排队、不等。
 set -e
+SRC=${0:A:h}
 HOST=${PCCTL_HOST:-mac}
 OUT=${PCCTL_DIR:-$HOME/.cache/pcctl}; mkdir -p "$OUT"
 SESS=${PCWEB_SESSION:-${CLAUDE_CODE_SESSION_ID:0:8}}; SESS=${SESS:-pid$$}
@@ -36,8 +42,27 @@ lock_rel(){ local o exp
   [ -f "$LK" ] && read -r o exp < "$LK" && [ "$o" = "$SESS" ] && rm -f "$LK"
   rmdir "$LK.d"
 }
+lock_lease(){ local o exp   # 单条命令做完：锁再留给本会话几秒，期间连续的命令不会被别人插进来
+  mkdir "$LK.d" 2>/dev/null || return 0
+  [ -f "$LK" ] && read -r o exp < "$LK" && [ "$o" = "$SESS" ] && echo "$SESS $(( $(date +%s) + ${PCCTL_LEASE:-15} ))" > "$LK"
+  rmdir "$LK.d"
+}
+# 笔记本上的前台工具（win/：fg.cs、fglib.ps1、guard.ps1、guard.vbs）有改动就推过去（按内容哈希；.ps1 加 BOM，PowerShell 5.1 才按 UTF-8 读）
+FGDIR='C:\Users\<WinUser>\AppData\Local\ClaudeHubFg'
+fg_sync(){ local src=$SRC/win mark=$OUT/fg-pushed.sha h st
+  h=$(cat "$src"/fg.cs "$src"/fglib.ps1 "$src"/guard.ps1 "$src"/guard.vbs | shasum | cut -c1-16)
+  [ "$(cat "$mark" 2>/dev/null)" = "$h" ] && return 0
+  st=$OUT/fgpush; rm -rf "$st"; mkdir -p "$st"
+  for f in fg.cs fglib.ps1 guard.ps1; do { printf '\xef\xbb\xbf'; cat "$src/$f"; } > "$st/$f"; done; cp "$src/guard.vbs" "$st/"
+  tsx sh $HOST "New-Item -ItemType Directory -Force '$FGDIR' | Out-Null" >/dev/null
+  tsx push $HOST -f "$st"/fg.cs "$st"/fglib.ps1 "$st"/guard.ps1 "$st"/guard.vbs -d "$FGDIR" >/dev/null || { echo "推送前台工具到笔记本失败" >&2; return 1; }
+  # 守护进程在跑旧版本就让它退出，下次 EnsureGuard 拉起新版
+  tsx sh $HOST "Remove-Item '$FGDIR\\guard.hb' -ErrorAction SilentlyContinue; New-Item -ItemType File -Force '$FGDIR\\guard.restart' | Out-Null" >/dev/null
+  echo "$h" > "$mark"
+}
 held_by_me(){ local o exp; [ -f "$LK" ] && read -r o exp < "$LK" && [ "$o" = "$SESS" ] && [ "$(date +%s)" -lt "${exp:-0}" ]; }
 PRE=$(cat <<'PS'
+. "$env:LOCALAPPDATA\ClaudeHubFg\fglib.ps1"; try{ EnsureGuard }catch{}
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 Add-Type 'using System;using System.Runtime.InteropServices;public class W{[DllImport("user32.dll")]public static extern bool SetProcessDPIAware();[DllImport("user32.dll")]public static extern bool SetCursorPos(int x,int y);[DllImport("user32.dll")]public static extern void mouse_event(uint f,int x,int y,int d,UIntPtr e);}'
 [W]::SetProcessDPIAware()|Out-Null
@@ -45,14 +70,33 @@ function Clk($d,$u){[W]::mouse_event($d,0,0,0,[UIntPtr]::Zero);Start-Sleep -m 40
 PS
 )
 run(){ tsx sh $HOST "$PRE
+${PCCTL_IDLE:+\$env:PCCTL_IDLE='$PCCTL_IDLE'}
+${PCCTL_IDLE_MAX:+\$env:PCCTL_IDLE_MAX='$PCCTL_IDLE_MAX'}
 $1" }
 cmd=$1; shift || true
+fg_sync
 case $cmd in
-  lock)   lock_get "${1:-300}"; echo "已占用鼠标键盘 ${1:-300} 秒（会话 $SESS），做完记得 pcctl unlock"; exit 0 ;;
-  unlock) lock_rel; echo "已释放鼠标键盘"; exit 0 ;;
+  lock)   lock_get "${1:-300}"; run "FgBegin '$SESS' ${1:-300}" | tr -d '\r'; echo "已占用鼠标键盘 ${1:-300} 秒（会话 $SESS），做完记得 pcctl unlock"; exit 0 ;;
+  unlock) held_by_me && run "FgEnd '$SESS'" | tr -d '\r'; lock_rel; echo "已释放鼠标键盘"; exit 0 ;;
+  held)   held_by_me; exit $? ;;
+  guard)  case ${1:-status} in
+            log) run 'Get-Content "$FGD\guard.log" -Tail 30 -Encoding UTF8' ;;
+            off) run 'New-Item -ItemType File -Force "$FGD\guard.off"|Out-Null; "前台守护已暂停（pcctl guard on 恢复）"' ;;
+            on)  run 'Remove-Item "$FGD\guard.off" -ErrorAction SilentlyContinue; "前台守护已恢复"' ;;
+            *)   run '$hb="$FGD\guard.hb"; $ok=(Test-Path $hb) -and ((Get-Date)-(Get-Item $hb).LastWriteTime).TotalSeconds -lt 20; "前台守护："+$(if($ok){"运行中 pid "+(Get-Content $hb)}else{"没在运行"})+$(if(Test-Path "$FGD\guard.off"){"（已暂停）"}); $e=FgRead; if($e){"前台操作中：会话 $($e.sess)，"+[math]::Max(0,$e.until-(FgNow))+" 秒后到期，老板原来的窗口「$(FgDesc $e.prev)」"}else{"现在没有员工在做前台操作"}; "老板最近一次键鼠输入：$([math]::Round([Fg]::Idle(),1)) 秒前"' ;;
+          esac; exit 0 ;;
 esac
-# 单条命令：自己没占着就临时排队占用，做完马上释放
-if held_by_me; then AUTO=0; else AUTO=1; lock_get 120; trap 'lock_rel' EXIT; fi
+# shot 只读：不排队、不等老板停手
+if [ "$cmd" != shot ]; then
+  # 单条命令：自己没占着就临时排队占用；做完锁再留 PCCTL_LEASE 秒给本会话（期间焦点不还，接着的命令不会被插队），到期由守护进程还焦点
+  if held_by_me; then FGB="FgBegin '$SESS' 60"; FGE=""; else lock_get 120; trap 'lock_lease' EXIT; FGB="FgBegin '$SESS' 120"; FGE="FgLease '$SESS' ${PCCTL_LEASE:-15}"; fi
+  run(){ tsx sh $HOST "$PRE
+${PCCTL_IDLE:+\$env:PCCTL_IDLE='$PCCTL_IDLE'}
+${PCCTL_IDLE_MAX:+\$env:PCCTL_IDLE_MAX='$PCCTL_IDLE_MAX'}
+$FGB
+$1
+$FGE" }
+fi
 case $cmd in
   shot)
     W=${1:-1280}
@@ -71,5 +115,5 @@ case $cmd in
   type)   B64=$(printf '%s' "$1" | base64)
           run "[System.Windows.Forms.Clipboard]::SetText([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$B64')));[System.Windows.Forms.SendKeys]::SendWait('^v')" ;;
   key)    run "[System.Windows.Forms.SendKeys]::SendWait('${1//\'/\'\'}')" ;;
-  *) sed -n '2,11p' "$0"; exit 1 ;;
+  *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

@@ -17,7 +17,13 @@ description: 浏览器标签/窗口收纳：防止各个会话在用户电脑的
    用户说“这个别关 / 帮我留着”：`pcweb pin <那个标签> "用户要留" --user`。不再需要了 `pcweb unpin …`。
 4. 不要用 `tsx sh mac 'start https://…'` / `Start-Process https://…` 在用户默认浏览器里开网页（那些标签谁也管不了），一律走 pcweb。
 
+5. **老板 2026-12-07 的要求**：专用 Chrome 里的窗口全归员工管，老板不收拾。打开新窗口前先关掉自己不用的旧窗口；
+   pin 只给真要留的页面，事情办完（比如老板已经登录好了）立刻 `pcweb unpin`。
+6. **需要老板登录/扫码**：`pcweb front` 把页面调到前台 + `pcweb pin "等老板登录 XX"` + 在总控台 `boss ask "【需要你登录】…"`
+   （不要只写在聊天里）。老板回复后核实是否真的登上；没登上就 `pcweb front` 再 `boss ask --urgent "【还没登录上】…"`。详见 company 技能 3⁹。
+
 ## 自动的部分（不用管，知道就行）
+- 会话台哨兵每 10 分钟回收一次：**30 分钟**没碰过、没标记保留的员工标签自动关（watchd 里 `PCWEB_IDLE_H=0.5 pcweb tidy`）。
 - 点链接弹出的新标签自动归开它的那个会话，`done` 时一起关。
 - 会话结束时，SessionEnd 钩子（`~/.local/bin/pcweb-end`，写在 ~/.claude/settings.json）在后台替它 `pcweb done`。
 - 每次有人调 pcweb，顺带（10 分钟最多一次）回收：闲置超过 3 小时（`PCWEB_IDLE_H`）的会话的标签、无主的空白页。
