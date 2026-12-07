@@ -35,7 +35,7 @@ latex-pdf 笔记.md -M date=2026-11-25 -M header-title=页眉右侧文字
 ```yaml
 ---
 title: 期中总复习笔记           # 大标题
-eyebrow: 北京大学 · 2026 秋 · 图像处理   # 标题上方一行小字
+eyebrow: （学校） · 2026 秋 · 图像处理   # 标题上方一行小字
 subtitle: Image Processing · Midterm Review   # 标题下方一行
 author: 某某
 date: 2026-11-25
