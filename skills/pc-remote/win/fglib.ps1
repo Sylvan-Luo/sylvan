@@ -52,8 +52,11 @@ function FgBegin($sess, $ttl) { FgLoad
     if ($now -ge $ep.until) { $m = FgGiveBack $ep; if ($m) { [Console]::Error.WriteLine("[前台] 上一段操作结束，$m") } }
     else { $prev = $ep.prev }     # 别的会话的操作还没到期（不经 pcctl 排队的情况）：沿用它记下的老板窗口
   }
+  $idle0 = [Fg]::Idle(); $t0 = Get-Date
   FgWaitIdle ''
   if (-not $prev) { $prev = [Fg]::Get() }
+  # 给 focus.log 记一行“员工前台操作开始”：开始时老板空闲了几秒、为此等了几秒、当时前台是什么（之后员工自己的注入会把 idle 清零，看不出有没有打断老板）
+  try { [IO.File]::AppendAllText("$FGD\focus.log", ((Get-Date).ToString('MM-dd HH:mm:ss.f') + "`tidle=" + $idle0.ToString('0.0') + "`t员工前台操作开始($sess)`t等了" + [int]((Get-Date) - $t0).TotalSeconds + "秒`t老板前台「" + (FgDesc $prev) + "」`r`n"), (New-Object Text.UTF8Encoding $false)) } catch {}
   FgWrite $sess $prev ((FgNow) + $ttl); FgMark
 }
 function FgLease($sess, $sec) { $ep = FgRead; if ($ep -and $ep.sess -eq $sess) { FgWrite $sess $ep.prev ((FgNow) + $sec) } }

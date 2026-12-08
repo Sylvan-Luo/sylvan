@@ -6,7 +6,7 @@
   mini    —— 说完一句把音频发到 mini，mini 上 whisper-large-v3-turbo 识别（免费，默认）
   aliyun  —— 阿里云百炼 Paraformer 实时识别，笔记本直连（要老板的 API Key，存在 Windows 凭据管理器 callcue-dashscope）
 """
-import base64, ctypes, json, os, queue, socket, subprocess, sys, threading, time, uuid
+import base64, ctypes, json, os, queue, re, socket, subprocess, sys, threading, time, uuid
 from ctypes import wintypes
 
 APP = os.path.join(os.environ.get("LOCALAPPDATA", "."), "callcue")
@@ -311,6 +311,81 @@ def hotkeys(callbacks):
         if msg.message == 0x0312 and msg.wParam in callbacks:
             callbacks[msg.wParam]()
 
+# ---------------- 模拟面试：语音播报（Windows 自带 Huihui）与点评页 ----------------
+TTS_PS = r"""Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq 'zh-CN' } | Select-Object -First 1
+if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }
+$s.Rate = 1
+if ($env:CALLCUE_TTS_VOL) { $s.Volume = [int]$env:CALLCUE_TTS_VOL }
+while ($null -ne ($l = [Console]::In.ReadLine())) {
+  if ($l -eq 'STOP') { continue }
+  $t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l)); $s.Speak($t)
+  [Console]::Out.WriteLine('done'); [Console]::Out.Flush() }"""
+
+class Speaker:
+    """一句一句念；busy 期间（以及念完 0.6 秒内）麦克风不收音，免得把面试官的声音当成回答。"""
+    def __init__(self):
+        self.q, self.proc, self.pending, self.last_end = queue.Queue(), None, 0, 0.0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def busy(self):
+        return self.pending > 0 or time.time() - self.last_end < 0.6
+
+    def say(self, text):
+        text = text.strip()
+        if text:
+            self.pending += 1; self.q.put(text)
+
+    def _run(self):
+        while True:
+            text = self.q.get()
+            try:
+                if not self.proc or self.proc.poll() is not None:
+                    ps1 = os.path.join(APP, "tts.ps1")
+                    with open(ps1, "w", encoding="utf-8-sig") as fh: fh.write(TTS_PS)
+                    self.proc = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1],
+                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=0x08000000)
+                self.proc.stdin.write((base64.b64encode(text.encode("utf-8")).decode() + "\r\n").encode()); self.proc.stdin.flush()
+                while True:
+                    line = self.proc.stdout.readline()
+                    if not line or b"done" in line: break
+            except Exception as e:
+                logf("tts", repr(e)); self.proc = None
+            finally:
+                self.pending -= 1; self.last_end = time.time()
+
+    def close(self):
+        try: self.proc and self.proc.kill()
+        except Exception: pass
+
+def md_to_html(md, title):
+    import html as H
+    out, table = [], False
+    def inline(x):
+        x = H.escape(x)
+        return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", x)
+    for line in md.splitlines():
+        l = line.strip()
+        if l.startswith("|"):
+            cells = [c.strip() for c in l.strip("|").split("|")]
+            if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c): continue
+            if not table: out.append("<table>"); table = True; tag = "th"
+            else: tag = "td"
+            out.append("<tr>" + "".join("<%s>%s</%s>" % (tag, inline(c), tag) for c in cells) + "</tr>"); continue
+        if table: out.append("</table>"); table = False
+        m = re.match(r"(#{1,3})\s+(.*)", l)
+        if m: out.append("<h%d>%s</h%d>" % (len(m.group(1)), inline(m.group(2)), len(m.group(1))))
+        elif re.match(r"(\d+\.|[-*])\s+", l): out.append("<p class=li>" + inline(l) + "</p>")
+        elif l: out.append("<p>" + inline(l) + "</p>")
+    if table: out.append("</table>")
+    css = ("body{font-family:'Microsoft YaHei',sans-serif;max-width:860px;margin:24px auto;line-height:1.6;color:#222}"
+           "h1{color:#1f4e9c}h2{border-left:4px solid #1f4e9c;padding-left:8px;margin-top:22px}"
+           "table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;vertical-align:top}th{background:#eef3fb}"
+           ".li{margin:2px 0 2px 12px}@media print{body{margin:0}}")
+    return "<!doctype html><meta charset=utf-8><title>%s</title><style>%s</style>%s" % (H.escape(title), css, "\n".join(out))
+
 # ---------------- 窗口 ----------------
 class App:
     def __init__(self):
@@ -336,11 +411,15 @@ class App:
         self.record_file = None
 
         bar = tk.Frame(root, bg="#fffdf3"); bar.pack(fill="x", padx=8, pady=(6, 2))
-        ttk.Combobox(bar, textvariable=self.mode, values=["面试", "客户沟通"], width=8, state="readonly").pack(side="left")
+        ttk.Combobox(bar, textvariable=self.mode, values=["面试", "客户沟通", "模拟面试官"], width=10, state="readonly").pack(side="left")
+        self.jd = tk.StringVar(value="量化研究实习")
+        self.jd_box = ttk.Combobox(bar, textvariable=self.jd, values=["量化研究实习", "自定义（用通话背景里的 JD）"], width=14, state="readonly")
+        self.jd_box.pack(side="left", padx=2)
         tk.Button(bar, text="通话背景…", command=self.edit_bg).pack(side="left", padx=4)
         self.btn_go = tk.Button(bar, text="▶ 开始", width=8, command=self.toggle, bg="#d9f2d9"); self.btn_go.pack(side="left", padx=4)
         self.btn_pause = tk.Button(bar, text="暂停", command=self.pause); self.btn_pause.pack(side="left", padx=2)
-        tk.Button(bar, text="换个说法", command=self.again).pack(side="left", padx=2)
+        tk.Button(bar, text="换个说法/我答完了", command=self.again).pack(side="left", padx=2)
+        tk.Button(bar, text="结束并出点评", command=self.report).pack(side="left", padx=2)
         tk.Button(bar, text="清空", command=self.clear).pack(side="left", padx=2)
         tk.Checkbutton(bar, text="保存文字记录", variable=self.save, bg="#fffdf3").pack(side="left", padx=6)
 
@@ -366,7 +445,10 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.quit)
 
         self.link = BrainLink(lambda m: self.events.put(("brain", m)), lambda s: self.events.put(("status", s)))
-        self.link.after_connect = self._send_start
+        self.link.after_connect = lambda: (self.link.send({"t": "jds"}), self._send_start())
+        self.speaker = None
+        self.mock = False
+        self.report_md, self.speak_buf = None, ""
         threading.Thread(target=hotkeys, args=({1: lambda: self.events.put(("ui", "pause")),
                                                  2: lambda: self.events.put(("ui", "again")),
                                                  3: lambda: self.events.put(("ui", "clear"))},), daemon=True).start()
@@ -400,8 +482,10 @@ class App:
 
     def _send_start(self):
         if self.running:
-            self.link.send({"t": "start", "mode": "interview" if self.mode.get() == "面试" else "client",
-                            "background": self.background})
+            mode = {"面试": "interview", "客户沟通": "client", "模拟面试官": "mock"}[self.mode.get()]
+            bg = self.background
+            if mode == "mock" and not self.jd.get().startswith("自定义"): bg = self.jd.get()
+            self.link.send({"t": "start", "mode": mode, "background": bg})
 
     def start(self):
         import numpy as np
@@ -413,11 +497,17 @@ class App:
             self.record_file = os.path.join(d, time.strftime("%Y%m%d-%H%M") + "-" + self.mode.get() + ".txt")
         else:
             self.record_file = None
+        self.mock = self.mode.get() == "模拟面试官"
+        self.mock_t0, self.answer_segs, self.report_md = time.time(), 0, None
+        if self.mock and not self.speaker: self.speaker = Speaker()
         self._send_start()
         self.vad_other = VAD("other", self._on_seg, silence=CONF["silence"], floor=0.002, on_part=self._on_part)
         self.vad_me = VAD("me", self._on_seg, silence=CONF["silence"], floor=0.004, on_part=self._on_part)
         self.vad_me.blocked = lambda: time.time() - self.vad_other.last_voice < 0.3   # 对方在说时不收麦克风（防回声）
-        if CONF["asr"] in ("auto", "aliyun"):
+        if self.mock:                                   # 模拟面试：面试官在念时不收麦克风；回答可以有停顿
+            self.vad_me.blocked = lambda: self.speaker.busy
+            self.vad_me.silence = 1.2
+        if CONF["asr"] in ("auto", "aliyun") and not self.mock:
             key = read_cred("callcue-dashscope")
             if not key:
                 if CONF["asr"] == "aliyun": self.set_status("凭据管理器里没有 callcue-dashscope，用 mini 识别")
@@ -425,7 +515,7 @@ class App:
                 self.cloud = AliyunASR(key, lambda t: self.events.put(("partial", t)),
                                        lambda t: self.events.put(("final", t)), lambda s: self.events.put(("status", s)))
             key = None
-        for kind, vad in (("other", self.vad_other), ("me", self.vad_me)):
+        for kind, vad in ((("me", self.vad_me),) if self.mock else (("other", self.vad_other), ("me", self.vad_me))):
             def sink(frame, info, vad=vad, kind=kind):
                 if info is not None:
                     self.events.put(("status", ("对方声音来自：" if kind == "other" else "麦克风：") + info)); return
@@ -450,6 +540,7 @@ class App:
         if who == "other" and self.cloud and self.cloud.ok:
             return                                   # 对方声道由云识别处理
         self.seg += 1; sid = "%s%d" % (who, self.seg)
+        if self.mock and who == "me" and end_t: self.answer_segs += 1
         if who == "other": self.speech_end[sid] = end_t
         self.link.send({"t": "audio", "who": who, "seg": sid, "drop": not end_t, "pcm": base64.b64encode(pcm).decode()})
 
@@ -461,7 +552,13 @@ class App:
 
     def again(self):
         self.pending_end = None
+        if self.mock:                                   # 模拟面试里这个键 = 我答完了
+            self.answer_segs = 0; self.link.send({"t": "turn"}); return
         self.link.send({"t": "again"})
+
+    def report(self):
+        if self.running and self.mock:
+            self.answer_segs = 0; self.link.send({"t": "report"}); self.set_status("正在生成点评…")
 
     def clear(self):
         self.txt.delete("1.0", "end"); self.prev.config(text=""); self.cue.config(text="")
@@ -471,7 +568,7 @@ class App:
 
     def add_line(self, who, text):
         self.txt.delete("partial.first", "partial.last") if self.txt.tag_ranges("partial") else None
-        self.txt.insert("end", ("对方：" if who == "other" else "我：") + text + "\n", who)
+        self.txt.insert("end", (("面试官：" if self.mock else "对方：") if who == "other" else "我：") + text + "\n", who)
         self.txt.see("end")
         if self.record_file:
             with open(self.record_file, "a", encoding="utf-8") as f:
@@ -494,6 +591,14 @@ class App:
                 elif kind == "brain": self.on_brain(m)
         except queue.Empty:
             pass
+        if self.running and self.mock and self.answer_segs and not self.speaker.busy \
+                and not self.vad_me.speaking and time.time() - self.vad_me.last_voice > CONF.get("answer_silence", 2.5):
+            self.answer_segs = 0
+            if time.time() - self.mock_t0 > CONF.get("mock_minutes", 10) * 60: self.report()
+            else: self.link.send({"t": "turn"})
+        if self.running and self.mock:
+            el = int(time.time() - self.mock_t0)
+            self.root.title("通话提词器 · 模拟面试 %d:%02d" % (el // 60, el % 60))
         self.root.after(40, self.poll)
 
     def on_brain(self, m):
@@ -501,7 +606,16 @@ class App:
         if t == "text" and m.get("text"):
             self.add_line(m["who"], m["text"])
             if m["who"] == "other": self.pending_end = self.speech_end.pop(m.get("seg"), None)
+        elif t == "jds":
+            self.jd_box.config(values=m["list"] + ["自定义（用通话背景里的 JD）"])
+        elif t == "cue_start" and m.get("kind") == "report":
+            self.report_md = ""; self.cue.config(text="正在写点评报告…")
+        elif t == "cue_delta" and self.report_md is not None:
+            self.report_md += m["d"]
+        elif t == "cue_end" and self.report_md is not None:
+            self.save_report(self.report_md); self.report_md = None
         elif t == "cue_start":
+            self.speak_buf = ""
             if self.cue_text: self.prev.config(text="上一句：" + self.cue_text)
             self.cue_text, self.cue_t0, self.first_lat = "", time.time(), None
             self.cue.config(text="…")
@@ -509,7 +623,16 @@ class App:
             if self.first_lat is None and self.pending_end:
                 self.first_lat = time.time() - self.pending_end
             self.cue_text += m["d"]; self.cue.config(text=self.cue_text)
+            if self.mock:                               # 一句一句交给语音，边生成边念
+                self.speak_buf += m["d"]
+                while True:
+                    mm = re.search(r"[。！？!?；]", self.speak_buf)
+                    if not mm: break
+                    self.speaker.say(self.speak_buf[:mm.end()]); self.speak_buf = self.speak_buf[mm.end():]
         elif t == "cue_end":
+            if self.mock:
+                self.speaker.say(self.speak_buf); self.speak_buf = ""
+                self.add_line("other", self.cue_text)
             if self.pending_end:
                 self.lat = "说完→首字 %.1fs，→整句 %.1fs" % (self.first_lat or 0, time.time() - self.pending_end)
                 logf("latency", self.lat, "brain first_ms", m.get("first_ms"))
@@ -521,9 +644,20 @@ class App:
         elif t == "status": self.set_status(m["msg"])
         elif t == "err": self.set_status("出错：" + m["msg"])
 
+    def save_report(self, md):
+        d = os.path.join(os.path.expanduser("~"), "Documents", "callcue记录"); os.makedirs(d, exist_ok=True)
+        f = os.path.join(d, "模拟面试点评-" + time.strftime("%Y%m%d-%H%M") + ".html")
+        with open(f, "w", encoding="utf-8") as fh: fh.write(md_to_html(md, "模拟面试点评"))
+        self.cue.config(text="点评已生成，已在浏览器打开：\n" + f)
+        self.set_status("点评：" + f)
+        try: os.startfile(f)
+        except Exception: pass
+        self.stop()
+
     def quit(self):
         try:
             self.stop_cap.set(); self.link.send({"t": "stop"}); self.link.close()
+            if self.speaker: self.speaker.close()
         finally:
             self.root.destroy()
 
@@ -619,6 +753,26 @@ if __name__ == "__main__":
         except Exception:
             pass
         app = App()
+        if "--demo-mock" in sys.argv:    # 测试：静音跑一场模拟面试（注入文字回答），最后出点评页
+            os.environ["CALLCUE_TTS_VOL"] = "0"
+            app.mode.set("模拟面试官")
+            def demo_mock():
+                answers = ["我是北大数学系大三的学生，做过一个因子回测的课程项目，熟悉 Python 和 pandas。",
+                           "我的思路是先写出分布函数，再求导得到密度，最后算期望，具体数字我需要再算一下。",
+                           "这个我不太确定，能给点提示吗？"]
+                time.sleep(4)
+                for a in answers:
+                    t0 = time.time()
+                    while time.time() - t0 < 60 and (app.speaker is None or app.speaker.busy or not app.cue_text): time.sleep(0.3)
+                    time.sleep(1.5); app.cue_text = ""
+                    app.events.put(("brain", {"t": "text", "who": "me", "text": a}))
+                    app.link.send({"t": "text", "who": "me", "text": a}); app.link.send({"t": "turn"})
+                    time.sleep(2)
+                t0 = time.time()
+                while time.time() - t0 < 60 and app.speaker.busy: time.sleep(0.3)
+                app.events.put(("ui", "report"))
+            app.root.after(1500, app.start)
+            threading.Thread(target=demo_mock, daemon=True).start()
         if "--demo" in sys.argv:         # 测试用：自动开始，并小音量播放一段录音给 loopback 采
             wav = sys.argv[sys.argv.index("--demo") + 1]
             def demo():

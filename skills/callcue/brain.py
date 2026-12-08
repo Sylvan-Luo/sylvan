@@ -16,6 +16,8 @@
 """
 import asyncio, base64, json, os, re, signal, sys, threading, time, queue
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mock
 
 HOME = Path.home()
 D = HOME / ".callcue"
@@ -53,6 +55,8 @@ class ASR:
         log(f"asr warm {time.time()-t:.1f}s {self.repo}")
         while True:
             pcm, cb = self.q.get()
+            if pcm is None:                     # 排队标记：前面的识别都做完了再回调（模拟面试“答完了”用）
+                cb("", 0); continue
             t = time.time()
             a = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768
             pk = float(np.percentile(np.abs(a), 99.5)) if len(a) else 0
@@ -120,7 +124,15 @@ class Call:
         cfg = load_cfg()
         prof = read_files(cfg, "profile_files", mode)
         rules = read_files(cfg, "rules_files", mode)      # 客户沟通：client-comm 的 outsourcing.md
-        self.system = (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
+        self.req, self.kind = None, "say"     # 模拟面试：待发给模型的指令、本轮输出种类（say / report）
+        if mode == "mock":                    # 模拟面试官：background = JD 文字（或预置 JD 名）
+            jd = mock.read_jd(cfg, background.strip()) or background
+            self.model = cfg.get("mock_model", model)
+            self.questions = mock.pick(mock.load_bank(cfg), jd, cfg.get("mock_questions", 6))
+            self.system = mock.build_system(jd, self.questions)
+            log("mock start", [q["title"] for q in self.questions])
+        else:
+          self.system = (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
                        ("\n\n【客户沟通规则（必须遵守）】\n" + rules if rules else "") +
                        ("\n\n【这通电话的背景（老板通话前填写）】\n" + background.strip() if background.strip() else "") +
                        ("\n\n【老板的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
@@ -145,9 +157,16 @@ class Call:
         log("claude started", self.proc.pid, self.model)
 
     def add(self, who, text):
+        if self.mode == "mock":               # 模拟面试：只记下候选人的话，等客户端说“答完了”再让面试官开口
+            if who == "me": self.pending.append("候选人：" + text)
+            return
         self.pending.append(("对方：" if who == "other" else "我：") + text)
         if who == "other" and not self.paused:
             self.kick()
+
+    def request(self, req, kind="say"):
+        self.req, self.kind = req, kind
+        self.kick()
 
     def regen(self):
         self.again = True
@@ -160,10 +179,19 @@ class Call:
 
     async def _turn(self):
         try:
-            while self.pending or self.again:
-                if self.paused and not self.again:
+            while self.pending or self.again or self.req:
+                if self.paused and not self.again and not self.req:
                     break
                 lines, self.pending = self.pending, []
+                if self.mode == "mock":
+                    if not self.req:
+                        self.pending = lines; break          # 候选人还没答完，先攒着
+                    if self.req.startswith("【候选人回答完毕】") and not lines:
+                        self.req = None; continue            # 没识别出任何回答（噪音误触发），面试官不开口
+                    msg = ("【候选人的回答】\n" + "\n".join(lines) + "\n\n" if lines else "") + self.req
+                    self.req = None
+                    await self._ask(msg)
+                    continue
                 msg = ""
                 if lines:
                     msg += "【新的通话记录】\n" + "\n".join(lines) + "\n\n"
@@ -199,7 +227,7 @@ class Call:
         self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": msg}}, ensure_ascii=False) + "\n").encode())
         await self.proc.stdin.drain()
         if not silent:
-            await self.send({"t": "cue_start", "id": cid})
+            await self.send({"t": "cue_start", "id": cid, "kind": self.kind})
         while True:
             line = await asyncio.wait_for(self.proc.stdout.readline(), 60)
             if not line:
@@ -268,7 +296,10 @@ class Brain:
                     if call: call.close()
                     call = Call(send, m.get("mode", "interview"), m.get("background", ""), m.get("model") or self.model)
                     await call.ensure()
-                    call.busy = True; loop.create_task(call.warm())
+                    if call.mode == "mock":
+                        call.request("【面试开始】")
+                    else:
+                        call.busy = True; loop.create_task(call.warm())
                     await send({"t": "status", "msg": "大脑就绪" + ("" if self.asr.ready else "（识别模型加载中）")})
                 elif t == "audio" and call:
                     who, seg = m.get("who", "other"), m.get("seg")
@@ -285,6 +316,11 @@ class Brain:
                     self.asr.submit(pcm, done)
                 elif t == "text" and call and m.get("text"):
                     call.add(m.get("who", "other"), m["text"])
+                elif t == "jds":
+                    await send({"t": "jds", "list": mock.list_jds(load_cfg())})
+                elif t in ("turn", "report") and call:   # 等前面排队的识别做完，回答才完整
+                    req = ("【候选人回答完毕】请按流程点评，并继续。", "say") if t == "turn" else ("【结束面试】请输出点评报告。", "report")
+                    self.asr.submit(None, lambda text, ms, c=call, r=req: loop.call_soon_threadsafe(c.request, *r))
                 elif t == "again" and call:
                     call.regen()
                 elif t == "pause" and call:

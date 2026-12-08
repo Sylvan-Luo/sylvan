@@ -16,6 +16,13 @@ mini brain.py（~/.venvs/callcue，按需拉起，30 分钟没连接自己退出
 协议见 brain.py 文件头。配置：mini `~/.callcue/config.json`（model、asr_repo、各模板读的背景资料文件），
 笔记本 `%LOCALAPPDATA%\callcue\config.json`（覆盖 callcue.py 里的 DEFAULT_CONF：ssh 主机、端口、silence、font、asr）。
 
+## 模拟面试官模式（2026-12-08 草稿，周会 D 线“面试陪练”）
+- 窗口左上选「模拟面试官」，右边选 JD（预置在 mini ~/data/tools/callcue/jd/*.md，首行 `题库：概率,期望` 指定分册；或选“自定义”用「通话背景」里粘贴的 JD）→「▶ 开始」。
+- 面试官（claude-sonnet-5-5，config 的 mock_model）用 Windows 自带中文语音 Huihui 念题；候选人对着麦克风答，停 2.5 秒（answer_silence）或按「我答完了」/Ctrl+Alt+N 视为答完 → 一句点评 + 追问或下一题。
+- 10 分钟（mock_minutes）后答完自动收尾，或点「结束并出点评」→ 生成一页点评 HTML 存到 文档\callcue记录\模拟面试点评-时间.html 并打开（可打印成 PDF）。
+- 题库：mock.py 解析量化组绿宝书 ~/quant-prep/product/分册*.md（167 题），每场按 JD 抽 6 题放进面试官提示词（候选人看不到）。题库是量化组的付费产品，不进本仓库。
+- 测试：`pythonw callcue.py --demo-mock`（静音、注入 3 段文字回答，最后出点评页；会弹窗和打开浏览器，先 `pcctl lock`）。
+
 ## 部署 / 更新笔记本端
 客户沟通模式把 `~/.callcue/config.json` 的 rules_files.client（= client-comm 的 references/outsourcing.md）整份放进系统提示当规则，手册更新后下一通电话自动生效。
 笔记本 `%LOCALAPPDATA%\callcue\config.json` 必须写 `ssh_config`（ClaudeHub 给的 ssh 配置文件）和 `hosts`（中转、直连两个主机别名），本机副本在 ~/data/tools/callcue/laptop/config.json（不进仓库）。
