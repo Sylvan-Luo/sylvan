@@ -370,20 +370,21 @@ def md_to_html(md, title):
         l = line.strip()
         if l.startswith("|"):
             cells = [c.strip() for c in l.strip("|").split("|")]
-            if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c): continue
+            if all(re.fullmatch(r":?-+:?", c) for c in cells if c): continue
             if not table: out.append("<table>"); table = True; tag = "th"
             else: tag = "td"
             out.append("<tr>" + "".join("<%s>%s</%s>" % (tag, inline(c), tag) for c in cells) + "</tr>"); continue
         if table: out.append("</table>"); table = False
         m = re.match(r"(#{1,3})\s+(.*)", l)
         if m: out.append("<h%d>%s</h%d>" % (len(m.group(1)), inline(m.group(2)), len(m.group(1))))
+        elif l.startswith(">"): out.append("<p class=note>" + inline(l.lstrip("> ")) + "</p>")
         elif re.match(r"(\d+\.|[-*])\s+", l): out.append("<p class=li>" + inline(l) + "</p>")
         elif l: out.append("<p>" + inline(l) + "</p>")
     if table: out.append("</table>")
     css = ("body{font-family:'Microsoft YaHei',sans-serif;max-width:860px;margin:24px auto;line-height:1.6;color:#222}"
            "h1{color:#1f4e9c}h2{border-left:4px solid #1f4e9c;padding-left:8px;margin-top:22px}"
            "table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;vertical-align:top}th{background:#eef3fb}"
-           ".li{margin:2px 0 2px 12px}@media print{body{margin:0}}")
+           ".li{margin:2px 0 2px 12px}.note{background:#f3f6fb;border-left:4px solid #9bb3d9;padding:6px 10px;color:#444}@media print{body{margin:0}}")
     return "<!doctype html><meta charset=utf-8><title>%s</title><style>%s</style>%s" % (H.escape(title), css, "\n".join(out))
 
 # ---------------- 窗口 ----------------
@@ -648,11 +649,14 @@ class App:
         d = os.path.join(os.path.expanduser("~"), "Documents", "callcue记录"); os.makedirs(d, exist_ok=True)
         f = os.path.join(d, "模拟面试点评-" + time.strftime("%Y%m%d-%H%M") + ".html")
         with open(f, "w", encoding="utf-8") as fh: fh.write(md_to_html(md, "模拟面试点评"))
+        logf("report saved", f, len(md), "chars")
         self.cue.config(text="点评已生成，已在浏览器打开：\n" + f)
         self.set_status("点评：" + f)
-        try: os.startfile(f)
-        except Exception: pass
+        if not os.environ.get("CALLCUE_DEMO"):
+            try: os.startfile(f)
+            except Exception: pass
         self.stop()
+        if os.environ.get("CALLCUE_DEMO"): self.root.after(2000, self.quit)    # 演示：出完点评自动关窗
 
     def quit(self):
         try:
@@ -754,10 +758,10 @@ if __name__ == "__main__":
             pass
         app = App()
         if "--demo-mock" in sys.argv:    # 测试：静音跑一场模拟面试（注入文字回答），最后出点评页
-            os.environ["CALLCUE_TTS_VOL"] = "0"
+            os.environ["CALLCUE_TTS_VOL"] = "0"; os.environ["CALLCUE_DEMO"] = "1"
             app.mode.set("模拟面试官")
             def demo_mock():
-                answers = ["我是北大数学系大三的学生，做过一个因子回测的课程项目，熟悉 Python 和 pandas。",
+                answers = ["可以，同意转写。",
                            "我的思路是先写出分布函数，再求导得到密度，最后算期望，具体数字我需要再算一下。",
                            "这个我不太确定，能给点提示吗？"]
                 time.sleep(4)

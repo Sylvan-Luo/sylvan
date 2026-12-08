@@ -248,6 +248,7 @@ class Call:
             elif ev.get("type") == "result":
                 if silent:
                     log(f"warm {time.time()-t0:.1f}s"); return
+                log(f"turn {self.mode}/{self.kind} first {int((first or 0)*1000)}ms total {int((time.time()-t0)*1000)}ms")
                 if ev.get("is_error"):
                     await self.send({"t": "err", "msg": str(ev.get("result"))[:200]})
                 await self.send({"t": "cue_end", "id": cid, "first_ms": int((first or 0) * 1000),
