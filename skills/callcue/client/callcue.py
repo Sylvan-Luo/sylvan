@@ -558,7 +558,7 @@ class App:
 
     def report(self):
         if self.running and self.mock:
-            self.answer_segs = 0; self.link.send({"t": "report"}); self.set_status("正在生成点评…")
+            self.answer_segs = 0; self.link.send({"t": "report", "minutes": round((time.time() - self.mock_t0) / 60, 1)}); self.set_status("正在生成点评…")
 
     def clear(self):
         self.txt.delete("1.0", "end"); self.prev.config(text=""); self.cue.config(text="")

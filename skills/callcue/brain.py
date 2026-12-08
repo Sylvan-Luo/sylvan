@@ -128,8 +128,11 @@ class Call:
         if mode == "mock":                    # 模拟面试官：background = JD 文字（或预置 JD 名）
             jd = mock.read_jd(cfg, background.strip()) or background
             self.model = cfg.get("mock_model", model)
-            self.questions = mock.pick(mock.load_bank(cfg), jd, cfg.get("mock_questions", 6))
-            self.system = mock.build_system(jd, self.questions)
+            try:
+                direction, self.questions = mock.pick_set(cfg, mock.load_bank(cfg), jd, cfg.get("mock_questions", 8))
+            except Exception as e:             # 题组文件不在时退回按分册随机
+                log("pick_set fail", e); direction, self.questions = "", mock.pick(mock.load_bank(cfg), jd, 6)
+            self.system = mock.build_system(jd, self.questions, direction, cfg.get("mock_minutes", 10))
             log("mock start", [q["title"] for q in self.questions])
         else:
           self.system = (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
@@ -319,7 +322,7 @@ class Brain:
                 elif t == "jds":
                     await send({"t": "jds", "list": mock.list_jds(load_cfg())})
                 elif t in ("turn", "report") and call:   # 等前面排队的识别做完，回答才完整
-                    req = ("【候选人回答完毕】请按流程点评，并继续。", "say") if t == "turn" else ("【结束面试】请输出点评报告。", "report")
+                    req = ("【候选人回答完毕】请按流程点评，并继续。", "say") if t == "turn" else ("【结束面试】本场实际时长约 %s 分钟。请输出点评报告。" % m.get("minutes", "?"), "report")
                     self.asr.submit(None, lambda text, ms, c=call, r=req: loop.call_soon_threadsafe(c.request, *r))
                 elif t == "again" and call:
                     call.regen()
