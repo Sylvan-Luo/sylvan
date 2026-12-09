@@ -55,3 +55,7 @@ wxr raw <子命令> …         透传给 wxread，输出原始 JSON（调试）
 - 只读本人、本机账号的数据库，不改任何微信数据，不取登录凭证，不做注入。
 - 群聊能读；**发送**一律不碰群（见 wechat-reply / wechat）。
 - 密钥、聊天内容都是隐私：不写进仓库、不发到外部服务。
+
+## 语音消息转文字（2026-12-09）
+`~/tools/wechat-read/wxvoice 名字 [N]`：取某私聊最近 N 条语音（media_0.db 的 VoiceInfo，微信 4.x 格式 `#!OPUS_RAW_V1`+3 字节头+[2 字节小端长度+opus 包]），
+用 ~/.venvs/wxvoice（PyAV）解码成 48k wav，再用 ~/.venvs/callcue 的 mlx-whisper（large-v3-turbo，先降到 16k）转文字。只读、本人账号。

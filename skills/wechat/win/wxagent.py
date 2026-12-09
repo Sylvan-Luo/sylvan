@@ -1142,29 +1142,85 @@ def add_friend(keyword, msg, remark='', dry=True, stage='send'):
             win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)      # 取消（等同点 ×），不发
             return {'ok': False, 'sent': False, 'stage': 'filled',
                     'msg': ('验证语没填进去' if not filled else '备注没填进去') + '，已取消申请、没有发送（截图 add_6_filled.png）'}
+        if stage == 'probe':                  # 调试：填好后把申请框留着（不发送），供 UIA/点击实验，之后由调用者关掉
+            return {'ok': True, 'stage': 'probe', 'dialog': int(dlg2), 'rect': [ld2, td2, rd2, bd2]}
         if dry or stage == 'filled':
             win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)
             return {'ok': True, 'dry': True, 'stage': 'filled',
                     'msg': '已填好给「%s」的好友申请并核对无误（未发送，已取消）：%s' % (keyword, msg)}
 
         # 6) 发送（“确定”/“发送”按钮）——以对话框消失为准，不以“点了按钮”为准
-        L.activate(dlg2)
-        clicked = _click_in(dlg2, ['确定', '发送'])
-        gone = False
-        for _ in range(12):
-            time.sleep(0.25)
+        # 点“确定”：12-09 两次实测普通 click 落进了对话框（备注框失焦）但按钮没触发。WeChat 的 Qt 窗口不暴露 UIA（无法 Invoke），
+        # 所以按“像人一样点”的顺序试，每一步都只在申请框还开着时做（框关了才算发出 → 不会重复发送）：
+        #   1) 先点标题栏空白让焦点离开输入框 → 鼠标移到按钮中心悬停 → 微移 → 慢按慢抬；2) 换按钮左侧三分之一再点一次（按久一点）；
+        #   3) 点回备注框，按 Enter（对话框默认按钮）。
+        def _btn():
+            """按颜色找底部左侧的绿色“确定”按钮（不按文字匹配：上面灰色的“发送添加朋友申请”含“发送”二字，以前误点的就是它）。
+            返回按钮中心（窗口内坐标）和绿色像素数；找不到返回 None。点之前存一张标了红圈的 add_7_click.png 供核对。"""
+            img = L.capture(dlg2); a = np.asarray(img).astype(int)
+            H, W = a.shape[:2]; y0 = int(H * 0.75)
+            r, g, b_ = a[y0:, :W // 2, 0], a[y0:, :W // 2, 1], a[y0:, :W // 2, 2]
+            m = (g > 150) & (g - r > 80) & (g - b_ > 30)          # 微信绿 ~(7,193,96)
+            ys, xs = np.nonzero(m)
+            if len(xs) < 200:
+                return None
+            cx, cy = int(np.median(xs)), int(np.median(ys)) + y0
+            try:
+                from PIL import ImageDraw
+                im2 = img.copy(); d = ImageDraw.Draw(im2)
+                d.ellipse((cx - 9, cy - 9, cx + 9, cy + 9), outline=(255, 0, 0), width=3)
+                im2.save(os.path.join(HERE, 'add_7_click.png'))
+            except Exception:
+                pass
+            return cx, cy, len(xs)
+
+        def _human_click(px, py, hold=0.12):
+            L.user32.SetCursorPos(int(px), int(py)); time.sleep(0.35)
+            L.user32.SetCursorPos(int(px) + 2, int(py) + 1); time.sleep(0.15)
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0); time.sleep(hold)
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+
+        def _closed(secs=6.0):
+            for _ in range(int(secs / 0.25)):
+                time.sleep(0.25)
+                if not win32gui.IsWindow(dlg2) or not win32gui.IsWindowVisible(dlg2):
+                    return True
+            return False
+
+        gone = False; clicked = None; method = ''
+        sc = L.dpi_scale(dlg2)
+        for step in (1, 2, 3):
             if not win32gui.IsWindow(dlg2) or not win32gui.IsWindowVisible(dlg2):
+                gone = True; break
+            L.activate(dlg2)
+            l2, t2_, r2, b2 = win32gui.GetWindowRect(dlg2)
+            bt = _btn()
+            if step in (1, 2):
+                if not bt:
+                    continue                                                   # 没找到绿色按钮就不乱点
+                clicked = '确定'
+                L.click(l2 + 24 * sc, t2_ + 14 * sc); time.sleep(0.3)        # 标题栏左侧空白：让焦点离开备注框
+                cx, cy, _n = bt
+                _human_click(l2 + cx + (0 if step == 1 else -12 * sc), t2_ + cy, hold=0.12 if step == 1 else 0.25)
+                method = '点击绿色确定按钮（第 %d 次，窗口内坐标 %d,%d）' % (step, cx, cy)
+            else:
+                for x, y, w, hh, tt in L.ocr(L.capture(dlg2)):          # 点回“备注”输入框（标签下方），再回车
+                    if tt.replace(' ', '') in ('备注', '备注名'):
+                        L.click(l2 + x + 20, t2_ + y + hh + 24 * sc); time.sleep(0.2); break
+                L.key(win32con.VK_RETURN)
+                method = '回车'
+            if _closed():
                 gone = True; break
         if not gone:
             _shot(dlg2, '7_sent')
             win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)      # 没发出去：取消掉，别把对话框留在老板屏幕上
             return {'ok': False, 'sent': False, 'to': keyword,
-                    'msg': '点了“确定”但申请框没关（%s），判定没发出去，已取消（截图 add_7_sent.png）' % ('点到了按钮' if clicked else '没找到按钮')}
-        return {'ok': True, 'sent': True, 'to': keyword, 'msg': '已发送给「%s」的好友申请（申请框已关闭）' % keyword}
+                    'msg': '三种方式（两种点法+回车）都没让申请框关闭（%s），判定没发出去，已取消（截图 add_7_sent.png）——请别重试，告诉后勤' % ('找到了确定按钮' if clicked else '没找到确定按钮')}
+        return {'ok': True, 'sent': True, 'to': keyword, 'method': method, 'msg': '已发送给「%s」的好友申请（申请框已关闭，用的是：%s）' % (keyword, method)}
     finally:
-        # 不管成败，把这次流程留下的“申请添加朋友”/“添加朋友”窗口都关掉（等同取消），不留在老板屏幕上
+        # 不管成败，把这次流程留下的“申请添加朋友”/“添加朋友”窗口都关掉（等同取消），不留在老板屏幕上（probe 调试除外）
         try:
-            for _ in range(3):
+            for _ in range(0 if stage == 'probe' else 3):
                 w = _win_by_title(h, ['申请添加朋友', '添加朋友'])
                 if not w:
                     break
