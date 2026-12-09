@@ -107,77 +107,116 @@ def rec_line(img, box):
 _SAVED = None   # 第一次往剪贴板里放东西前，先存下老板原来剪贴板里的文字/图片；restore_clip() 放回去
 
 
+_CLIP_HWND = None
+
+
+def _clip_hwnd():
+    """剪贴板要用本进程的一个真窗口打开：OpenClipboard(NULL) 时 EmptyClipboard 会把所有者设成 NULL，
+    接着 SetClipboardData 就报“句柄无效”(6)（微软文档写明的行为，12-09 加好友连续失败就是这个）。建一个隐藏的 message-only 窗口专门用。"""
+    global _CLIP_HWND
+    if not _CLIP_HWND:
+        try:
+            _CLIP_HWND = win32gui.CreateWindowEx(0, 'STATIC', 'claude-clip', 0, 0, 0, 0, 0, -3, 0, 0, None)   # HWND_MESSAGE
+        except Exception:
+            _CLIP_HWND = 0
+    return _CLIP_HWND
+
+
+def _open_clip(tries=20):
+    """打开剪贴板；被别的程序占着时等 100–300ms 重试。打不开返回 False（调用者不能再往下写，否则会报“句柄无效”）。"""
+    import random
+    for i in range(tries):
+        try:
+            win32clipboard.OpenClipboard(_clip_hwnd() or None)
+            return True
+        except Exception:
+            time.sleep(0.1 + random.random() * 0.2)
+    return False
+
+
+def _close_clip():
+    try:
+        win32clipboard.CloseClipboard()
+    except Exception:
+        pass
+
+
 def save_clip():
     global _SAVED
     if _SAVED is not None:
         return
     _SAVED = {}
+    if not _open_clip():
+        return
     try:
-        win32clipboard.OpenClipboard()
-        try:
-            html = win32clipboard.RegisterClipboardFormat('HTML Format')
-            for f in (win32clipboard.CF_UNICODETEXT, win32clipboard.CF_DIB, html):
+        html = win32clipboard.RegisterClipboardFormat('HTML Format')
+        for f in (win32clipboard.CF_UNICODETEXT, win32clipboard.CF_DIB, html):
+            try:
                 if win32clipboard.IsClipboardFormatAvailable(f):
-                    try:
-                        _SAVED[f] = win32clipboard.GetClipboardData(f)
-                    except Exception:
-                        pass
-        finally:
-            win32clipboard.CloseClipboard()
-    except Exception:
-        pass
+                    _SAVED[f] = win32clipboard.GetClipboardData(f)
+            except Exception:
+                pass
+    finally:
+        _close_clip()
 
 
 def restore_clip():
     global _SAVED
-    if not _SAVED:
-        _SAVED = None
+    saved, _SAVED = _SAVED, None
+    if not saved:
         return
     for _ in range(5):
+        if not _open_clip():
+            return                      # 实在打不开就算了，不影响主流程
         try:
-            win32clipboard.OpenClipboard(); break
+            win32clipboard.EmptyClipboard()
+            for f, v in saved.items():
+                try:
+                    if f == win32clipboard.CF_UNICODETEXT:
+                        win32clipboard.SetClipboardText(v, f)      # 同上：纯数字文字不能走 SetClipboardData
+                    else:
+                        win32clipboard.SetClipboardData(f, v)
+                except Exception:
+                    pass
+            return
         except Exception:
-            time.sleep(0.1)
-    try:
-        win32clipboard.EmptyClipboard()
-        for f, v in _SAVED.items():
-            try:
-                win32clipboard.SetClipboardData(f, v)
-            except Exception:
-                pass
-    except Exception:
-        pass
-    finally:
-        try:
-            win32clipboard.CloseClipboard()
-        except Exception:
-            pass
-    _SAVED = None
+            time.sleep(0.2)
+        finally:
+            _close_clip()
 
 
 def set_clip(text):
+    """把文字放进剪贴板（CF_UNICODETEXT）。每次都 OpenClipboard→EmptyClipboard→SetClipboardData→CloseClipboard，
+    再读回来核对；剪贴板被别的程序占着/写失败就等一下重试，最多 8 次；仍不行抛出明确的错误。（12-09 修“句柄无效”）"""
     save_clip()
-    for _ in range(5):
+    last = None
+    for _ in range(8):
+        if not _open_clip():
+            last = '剪贴板一直被别的程序占着'; continue
         try:
-            win32clipboard.OpenClipboard(); break
-        except Exception:
-            time.sleep(0.1)
-    try:
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardData(win32clipboard.CF_UNICODETEXT, text)
-    finally:
-        win32clipboard.CloseClipboard()
+            win32clipboard.EmptyClipboard()
+            # 不用 SetClipboardData：pywin32 会把纯数字字符串（手机号！）当成句柄号，报“句柄无效”(6)。SetClipboardText 正确处理（12-09）
+            win32clipboard.SetClipboardText(text, win32clipboard.CF_UNICODETEXT)
+        except Exception as e:
+            last = repr(e)
+            _close_clip(); time.sleep(0.2); continue
+        _close_clip()
+        if get_clip() == text:
+            return True
+        last = '写进去后读回来不一致'
+        time.sleep(0.2)
+    raise RuntimeError('往剪贴板放文字失败：%s' % last)
 
 
 def get_clip():
+    if not _open_clip(10):
+        return None
     try:
-        win32clipboard.OpenClipboard()
-        try:
-            return win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
-        finally:
-            win32clipboard.CloseClipboard()
+        return win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
     except Exception:
         return None
+    finally:
+        _close_clip()
 
 
 def key(*vks, up_delay=0.03):

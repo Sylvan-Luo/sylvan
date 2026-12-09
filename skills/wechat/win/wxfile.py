@@ -15,16 +15,19 @@ def set_clipboard_files(paths):
     L.save_clip()       # 先存下老板原来的剪贴板，发完 restore_fg 放回去
     files = ''.join(os.path.normpath(p) + '\0' for p in paths) + '\0'
     data = struct.pack('<IiiII', 20, 0, 0, 0, 1) + files.encode('utf-16-le')
-    for _ in range(5):
+    last = None
+    for _ in range(8):                  # 和 wxlib.set_clip 同一套：打开不了/写失败就等一下重试（12-09）
+        if not L._open_clip():
+            last = '剪贴板一直被别的程序占着'; continue
         try:
-            win32clipboard.OpenClipboard(); break
-        except Exception:
-            time.sleep(0.1)
-    try:
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardData(win32con.CF_HDROP, data)
-    finally:
-        win32clipboard.CloseClipboard()
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_HDROP, data)
+            return
+        except Exception as e:
+            last = repr(e); time.sleep(0.2)
+        finally:
+            L._close_clip()
+    raise RuntimeError('往剪贴板放文件失败：%s' % last)
 
 
 def main():

@@ -1125,8 +1125,13 @@ def add_friend(keyword, msg, remark='', dry=True, stage='send'):
         remark_ok = True
         if filled and remark:
             remark_ok = False
-            for _ in range(2):
-                if _click_in(dlg2, ['备注名', '备注'], right=True):
+            for attempt in range(2):
+                # 新版申请框里“备注”标签在输入框上方：点标签下方 ~24px；找不到标签再退回旧的“点标签右侧”
+                hit = False
+                for x, y, w, hh, t2 in L.ocr(L.capture(dlg2)):
+                    if t2.replace(' ', '') in ('备注', '备注名'):
+                        L.activate(dlg2); L.click(ld2 + x + 20, td2 + y + hh + 24 * L.dpi_scale(dlg2)); hit = True; break
+                if hit or _click_in(dlg2, ['备注名', '备注'], right=True):
                     time.sleep(0.25)
                     L.key(win32con.VK_CONTROL, ord('A')); L.key(win32con.VK_DELETE)
                     L.set_clip(remark); L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.4)
