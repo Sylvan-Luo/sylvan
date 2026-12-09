@@ -31,6 +31,9 @@
 #   pcweb front 会等老板停手再真正调到前台，并让守护 10 分钟内不把它压回去。
 #   PCWEB_PROFILE=N：用第 N 套专用 Chrome（端口 9222+N、%LOCALAPPDATA%\ClaudeChromeN），同一网站登录另一个账号时用；先 PCWEB_PROFILE=N pcweb start
 set -e
+# 没有自己的命令窗口（哨兵 watchd、LaunchAgent 等，CLAUDEHUB_WINDOW 为空）时，走会话台的 tsx shim 借一条连着的窗口通道；
+# 直接用 ~/.local/bin/tsx 会退回直连、时通时断（12-09 哨兵里闲鱼/BOSS 巡检“列表没读到”的根因）
+[[ -z ${CLAUDEHUB_WINDOW:-} && -x $HOME/claude-ui/shim/tsx ]] && path=($HOME/claude-ui/shim $path)
 HOST=${PCCTL_HOST:-mac}; OUT=${PCCTL_DIR:-$HOME/.cache/pcctl}; mkdir -p "$OUT"
 SESS=${PCWEB_SESSION:-${CLAUDE_CODE_SESSION_ID:0:8}}; SESS=${SESS:-shared}; SESS=${SESS//[^A-Za-z0-9_-]/}
 CDP=$(cat <<'PS'

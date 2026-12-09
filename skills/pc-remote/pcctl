@@ -19,6 +19,9 @@
 #   记下他当时的前台窗口；unlock 时（或单条命令做完 PCCTL_LEASE=15 秒后由守护进程）把焦点还回去；unlock --keep 不还（pcweb front 用）。
 #   单条命令做完锁再保留 15 秒给同一会话接着用（别的会话最多多等 15 秒）。shot 只读，不排队、不等。
 set -e; setopt pipefail
+# 没有自己的命令窗口（哨兵 watchd、LaunchAgent 等，CLAUDEHUB_WINDOW 为空）时，走会话台的 tsx shim 借一条连着的窗口通道；
+# 直接用 ~/.local/bin/tsx 会退回直连、时通时断（12-09 哨兵里闲鱼/BOSS 巡检“列表没读到”的根因）
+[[ -z ${CLAUDEHUB_WINDOW:-} && -x $HOME/claude-ui/shim/tsx ]] && path=($HOME/claude-ui/shim $path)
 SRC=${0:A:h}
 HOST=${PCCTL_HOST:-mac}
 OUT=${PCCTL_DIR:-$HOME/.cache/pcctl}; mkdir -p "$OUT"
