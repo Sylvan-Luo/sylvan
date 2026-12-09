@@ -8,6 +8,7 @@
 #   pcctl type '文字'               经剪贴板粘贴（支持中文）
 #   pcctl key '^l'                  SendKeys 语法：^=Ctrl %=Alt +=Shift {ENTER} {TAB} {ESC}
 #   pcctl lock [秒=300] / pcctl unlock   连续多步操作（截图→点击→输入）前先占住鼠标键盘，做完释放（释放时把焦点还给老板）
+#   pcctl clickwin 句柄 FX FY        点窗口内按比例的位置（0–1，与 DPI 无关），先悬停再点
 #   pcctl held                      本会话是否正占着鼠标键盘（退出码 0=是），给 wx 等工具用
 #   pcctl guard [status|log|focus [N]|off|on]  笔记本上的前台守护（专用 Chrome 不许抢前台/挡窗口；到期还焦点；focus=每次前台切换记录）
 # 多会话排队（2026-12-06）：鼠标键盘只有一套，同一时间只让一个会话用。每条命令自动排队；
@@ -119,6 +120,10 @@ case $cmd in
     echo "$F  原始=$SZ  缩放=$(echo "scale=4;$OW/$W"|bc)（截图坐标×此值=原始坐标，直接传给 pcctl click/move；多屏原点已自动处理）" ;;
   # 坐标 = pcctl shot 截图里的坐标 × 打印的缩放比例（“截图原始坐标”）。多屏时截图左上角是虚拟屏原点（左边副屏会让它变成负数，
   # 如老板笔记本 -3840,0），这里自动加回原点再点；单屏原点是 0，和以前一样。要用真正的屏幕坐标（可为负）加 --screen。（2026-12-07 修）
+  clickwin)  # pcctl clickwin 窗口句柄 FX FY：点某窗口内按比例的位置（0–1；与 DPI 无关，在 pcctl 自己的坐标系里取窗口矩形），先悬停再点（wx addfriend 点确定用）
+    run "Add-Type 'using System;using System.Runtime.InteropServices;public class WR{[StructLayout(LayoutKind.Sequential)]public struct R{public int L,T,Rt,B;}[DllImport(\"user32.dll\")]public static extern bool GetWindowRect(IntPtr h,out R r);[DllImport(\"user32.dll\")]public static extern bool IsWindow(IntPtr h);}'
+if(-not [WR]::IsWindow([IntPtr]$1)){ throw '窗口已经不在了' }; \$r=New-Object WR+R; [WR]::GetWindowRect([IntPtr]$1,[ref]\$r)|Out-Null
+\$x=[int](\$r.L+$2*(\$r.Rt-\$r.L)); \$y=[int](\$r.T+$3*(\$r.B-\$r.T)); [W]::SetCursorPos(\$x,\$y)|Out-Null; Start-Sleep -m 300; [W]::SetCursorPos(\$x+1,\$y)|Out-Null; Start-Sleep -m 120; Clk 2 4; \"clicked \$x,\$y in window [\$(\$r.L),\$(\$r.T),\$(\$r.Rt),\$(\$r.B)]\"" ;;
   move|click|dclick|rclick)
     if [ "$3" = --screen ]; then O='$ox=0;$oy=0'; else O='$vs=[System.Windows.Forms.SystemInformation]::VirtualScreen;$ox=$vs.Left;$oy=$vs.Top'; fi
     case $cmd in move) A="";; click) A="Clk 2 4";; dclick) A="Clk 2 4;Start-Sleep -m 80;Clk 2 4";; rclick) A="Clk 8 16";; esac

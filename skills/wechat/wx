@@ -116,6 +116,31 @@ class fg_lock:
             pass
 
 
+def addfriend_send(kw, msg, extra):
+    """真发好友申请（12-09 改）：wxagent 填好并核对验证语/备注、找到绿色“确定”后把申请框留着；“确定”由 pcctl clickwin
+    用真实鼠标点（wxagent 自己发的点击微信不认）；框关掉才算发出；6 秒没关再点一次；仍没关就取消、报没发。全程在 fg_lock 里。"""
+    r = agent('addfriend', b64(kw), b64(msg), *extra, '--stage=confirm', timeout=120)
+    if r.get('stage') != 'confirm' or not r.get('dialog'):
+        return r                                   # 搜不到 / 已是好友 / 没填上 / 崩了（agent 已自己清理）
+    h = str(r['dialog']); fx, fy = '%.4f' % r['fx'], '%.4f' % r['fy']
+    pc = shutil.which('pcctl') or os.path.join(HOME, '.local', 'bin', 'pcctl')
+    closed = False; how = ''
+    try:
+        for i in range(2):
+            p = subprocess.run([pc, 'clickwin', h, fx, fy], capture_output=True, text=True, timeout=200)
+            how = (p.stdout.strip().splitlines() or [''])[-1]
+            c = agent('dlgclosed', h, '6', timeout=60)
+            if c.get('closed'):
+                closed = True; break
+    finally:
+        if not closed:
+            agent('cleanupadd', timeout=60)        # 没发出去：取消，别把框留在老板屏幕上
+    if closed:
+        return {'ok': True, 'sent': True, 'to': kw, 'msg': '已发送给「%s」的好友申请（申请框已关闭；pcctl 真实鼠标点击 %s）' % (kw, how)}
+    return {'ok': False, 'sent': False, 'to': kw,
+            'msg': 'pcctl 点了两次绿色“确定”（%s）申请框都没关，判定没发出去，已取消（看笔记本 add_7_click.png）——请别重试，告诉后勤' % how}
+
+
 def sendfile(name, path, dry=False):
     """给私聊好友发送一个文件。path 是 mini 上的本地文件，先推到笔记本再发（群聊会被 open_chat 拒绝）。"""
     ensure_code()
@@ -389,8 +414,11 @@ def main():
         if len(args) < 2:
             raise SystemExit('用法：wx addfriend 微信号/手机号 验证语 [备注] [--dry]（加好友前务必先给用户确认）')
         extra = [b64(args[2])] if len(args) > 2 else []
-        with fg_lock(240):
-            r = agent('addfriend', b64(args[0]), b64(args[1]), *extra, *(['--dry'] if '--dry' in a else []), timeout=120)
+        with fg_lock(300):
+            if '--dry' in a:
+                r = agent('addfriend', b64(args[0]), b64(args[1]), *extra, '--dry', timeout=120)
+            else:
+                r = addfriend_send(args[0], args[1], extra)
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'read':
         with fg_lock():

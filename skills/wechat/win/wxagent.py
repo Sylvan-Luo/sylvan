@@ -737,6 +737,7 @@ _WAS_HIDDEN = False
 
 
 BUSY = os.path.join(HERE, 'busy.lock')
+_KEEP_DLG = False   # addfriend stage=confirm：把填好的申请框留给 mini 上的 pcctl 去点确定
 
 
 def fg_episode():
@@ -1142,6 +1143,24 @@ def add_friend(keyword, msg, remark='', dry=True, stage='send'):
             win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)      # 取消（等同点 ×），不发
             return {'ok': False, 'sent': False, 'stage': 'filled',
                     'msg': ('验证语没填进去' if not filled else '备注没填进去') + '，已取消申请、没有发送（截图 add_6_filled.png）'}
+        if stage == 'confirm' and not dry:   # 12-09：确定交给 mini 上的 pcctl 用真实鼠标点（wxagent 自己发的点击微信不认）
+            L.activate(dlg2); time.sleep(0.2)
+            img = L.capture(dlg2); a = np.asarray(img).astype(int); H, W = a.shape[:2]; y0 = int(H * 0.75)
+            r_, g_, b_ = a[y0:, :W // 2, 0], a[y0:, :W // 2, 1], a[y0:, :W // 2, 2]
+            ys, xs = np.nonzero((g_ > 150) & (g_ - r_ > 80) & (g_ - b_ > 30))
+            if len(xs) < 200:
+                win32gui.PostMessage(dlg2, win32con.WM_CLOSE, 0, 0)
+                return {'ok': False, 'sent': False, 'stage': 'confirm', 'msg': '申请框里没找到绿色“确定”按钮，已取消、没发送（截图 add_6_filled.png）'}
+            cx, cy = int(np.median(xs)), int(np.median(ys)) + y0
+            try:
+                from PIL import ImageDraw
+                im2 = img.copy(); dd = ImageDraw.Draw(im2); dd.ellipse((cx - 9, cy - 9, cx + 9, cy + 9), outline=(255, 0, 0), width=3)
+                im2.save(os.path.join(HERE, 'add_7_click.png'))
+            except Exception:
+                pass
+            global _KEEP_DLG
+            _KEEP_DLG = True
+            return {'ok': True, 'stage': 'confirm', 'dialog': int(dlg2), 'fx': cx / W, 'fy': cy / H, 'to': keyword}
         if stage == 'probe':                  # 调试：填好后把申请框留着（不发送），供 UIA/点击实验，之后由调用者关掉
             return {'ok': True, 'stage': 'probe', 'dialog': int(dlg2), 'rect': [ld2, td2, rd2, bd2]}
         if dry or stage == 'filled':
@@ -1219,8 +1238,9 @@ def add_friend(keyword, msg, remark='', dry=True, stage='send'):
         return {'ok': True, 'sent': True, 'to': keyword, 'method': method, 'msg': '已发送给「%s」的好友申请（申请框已关闭，用的是：%s）' % (keyword, method)}
     finally:
         # 不管成败，把这次流程留下的“申请添加朋友”/“添加朋友”窗口都关掉（等同取消），不留在老板屏幕上（probe 调试除外）
+        keep = stage == 'probe' or _KEEP_DLG
         try:
-            for _ in range(0 if stage == 'probe' else 3):
+            for _ in range(0 if keep else 3):
                 w = _win_by_title(h, ['申请添加朋友', '添加朋友'])
                 if not w:
                     break
@@ -1231,7 +1251,31 @@ def add_friend(keyword, msg, remark='', dry=True, stage='send'):
             os.remove(BUSY)
         except OSError:
             pass
-        restore_fg(prev)
+        if keep:
+            L.restore_clip()                  # 框留给 pcctl 去点：只放回剪贴板，不切走前台（不然框会被挡住）
+        else:
+            restore_fg(prev)
+
+
+def dlg_closed(h, secs=6.0):
+    """申请框（句柄 h）在 secs 秒内关掉了吗。"""
+    for _ in range(int(secs / 0.25)):
+        if not win32gui.IsWindow(h) or not win32gui.IsWindowVisible(h):
+            return True
+        time.sleep(0.25)
+    return not win32gui.IsWindow(h) or not win32gui.IsWindowVisible(h)
+
+
+def cleanup_add(h=0):
+    """关掉残留的申请框/添加朋友窗口（等同取消）。"""
+    m = L.find_main()
+    n = 0
+    for _ in range(3):
+        w = _win_by_title(m, ['申请添加朋友', '添加朋友']) if m else 0
+        if not w:
+            break
+        win32gui.PostMessage(w, win32con.WM_CLOSE, 0, 0); n += 1; time.sleep(0.4)
+    return n
 
 
 def main():
@@ -1255,7 +1299,21 @@ def main():
         kw = b(sys.argv[2]); msg = b(sys.argv[3])
         remark = b(sys.argv[4]) if len(sys.argv) > 4 and not sys.argv[4].startswith('--') else ''
         stage = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--stage=')), 'send')
-        print(json.dumps(add_friend(kw, msg, remark, dry='--dry' in sys.argv, stage=stage), ensure_ascii=False))
+        try:
+            r = add_friend(kw, msg, remark, dry='--dry' in sys.argv, stage=stage)
+        except Exception as e:            # 中途崩了（窗口句柄失效等）：关掉自己打开的申请框/添加朋友窗口，明确报没发送（12-09）
+            log('addfriend error', traceback.format_exc())
+            n = 0
+            try:
+                n = cleanup_add()
+            except Exception:
+                pass
+            r = {'ok': False, 'sent': False, 'msg': '加好友中途出错（%s），已关掉 %d 个申请框/添加朋友窗口，没有发送' % (e, n)}
+        print(json.dumps(r, ensure_ascii=False))
+    elif cmd == 'dlgclosed':              # wx（mini）在 pcctl 点完确定后查申请框关了没
+        print(json.dumps({'closed': dlg_closed(int(sys.argv[2]), float(sys.argv[3]) if len(sys.argv) > 3 else 6.0)}))
+    elif cmd == 'cleanupadd':
+        print(json.dumps({'closed_windows': cleanup_add()}))
     elif cmd == 'show':
         h = L.find_main()
         print(json.dumps({'ok': bool(h and unhide(h, activate=True))}))
