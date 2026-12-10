@@ -168,12 +168,25 @@ def collect(day=None):
         for x in ('used', 'sinceb', 'h5', 'h24', 'h3', 'day'): G[x] += m[x]
     left = max(0.0, 100 - used7)
     frac = min(1.0, max(0.0, (now - bstart) / max(1, reset - bstart)))
+    plan = (bud or {}).get('plan') or {}
+    pstate = None
+    if plan.get('phases') and plan.get('shares'):  # 时段预算：应花 = 起点已花 + 已过时段份额 + 当前时段份额×已过比例
+        t0 = plan['start']; done = 0; idx = None
+        for i, ph in enumerate(plan['phases']):
+            if now < ph[0]:
+                idx = i; pf = (now - t0) / max(1, ph[0] - t0); break
+            t0 = ph[0]
+        pstate = (idx, pf if idx is not None else 1.0)
     for gn, G in groups.items():
         G['members'].sort(key=lambda m: -m['used'])
         b = (bud or {}).get('groups', {}).get(gn)
         if b is not None:
             G['budget'] = b
             G['should'] = b * frac
+            if pstate and gn in plan['shares']:
+                sh = plan['shares'][gn]; idx, pf = pstate
+                if idx is None: G['should'] = b
+                else: G['should'] = plan['base'].get(gn, 0) + sum(sh[:idx]) + sh[idx] * max(0.0, min(1.0, pf))
             G['remain'] = b - G['sinceb']
             G['ahead'] = G['sinceb'] - G['should']  # >0 花快了
     h5_units = sum(r['h5'] for r in per.values())
@@ -199,7 +212,7 @@ def collect(day=None):
             'used_pct': round(used7, 1), 'left_pct': round(left, 1),
             'five_hour': rate['five_hour'], 'h5_est_pct_of_week': round(h5_units * k, 1),
             'budget_set_at': bud['set_at'] if bud else None, 'reserve': (bud or {}).get('reserve'),
-            'elapsed_frac': round(frac, 3), 'rate3h': round(r3, 2), 'rate_src': src, 'rate24h': round(r24, 2),
+            'elapsed_frac': round(frac, 3), 'phase': next(({'end': ph[0], 'target': ph[1], 'name': ph[2]} for ph in plan.get('phases', []) if ph[0] > now), None), 'rate3h': round(r3, 2), 'rate_src': src, 'rate24h': round(r24, 2),
             'proj3h': round(used7 + r3 * hl, 1), 'proj24h': round(used7 + r24 * hl, 1),
             'day': time.strftime('%Y-%m-%d', time.gmtime(d0 + 8 * 3600)), 'groups': groups}
 
@@ -212,7 +225,10 @@ def show(d, only=None):
     f5 = d['five_hour']
     print(f"7 天额度：已用 {d['used_pct']}%  剩 {d['left_pct']}%  重置 {fmt_t(d['reset'])}（多伦多时间，还有 {d['hours_left']} 小时）"
           f"  | 5 小时窗口：已用 {f5['used']*100:.0f}% 重置 {fmt_t(f5['reset'])}")
-    if d['budget_set_at']:
+    if d.get('phase'):
+        ph = d['phase']
+        print(f"时段预算：当前「{ph['name']}」到 {time.strftime('%m-%d %H:%M', time.gmtime(ph['end'] + 8 * 3600))}（北京），累计用量目标 {ph['target']}%（应花按这一段的份额线性算）；储备 {d['reserve']}%")
+    elif d['budget_set_at']:
         print(f"预算定于 {fmt_t(d['budget_set_at'])}，应急保留 {d['reserve']}%；按时间均匀花，到现在应花掉各组预算的 {d['elapsed_frac']*100:.0f}%")
     else:
         print('本周期还没定预算（budget set 组=百分比 ...）')
@@ -290,11 +306,11 @@ def alert(d):
         at = d['used_pct'] + d['rate3h'] * hu
         cap = max(0.0, tgt - d['used_pct']) / max(0.5, hu)
         if at > tgt + 3 and due('high', 3 * 3600):
-            m = (f"按时段预算，「{name}」到 {fmt_t(end)} 累计用量目标是 {tgt:.0f}%；近 3 小时约 {d['rate3h']:.1f}%/小时，"
+            m = (f"按时段预算，「{name}」到北京 {time.strftime('%m-%d %H:%M', time.gmtime(end + 8 * 3600))} 累计用量目标是 {tgt:.0f}%；近 3 小时约 {d['rate3h']:.1f}%/小时，"
                  f"照这样到时会用到约 {at:.0f}%，会挤占后面时段。请放慢到每小时约 {cap:.2f}% 以内，先保在岗监控和老板交代的活。")
             out.append('【放慢】' + m); ntc.append('【放慢】' + m)
         if at < tgt - 5 and hu > 3 and due('low', 3 * 3600):
-            m = (f"按时段预算，「{name}」到 {fmt_t(end)} 累计用量目标是 {tgt:.0f}%，照现在的速度只到约 {at:.0f}%。"
+            m = (f"按时段预算，「{name}」到北京 {time.strftime('%m-%d %H:%M', time.gmtime(end + 8 * 3600))} 累计用量目标是 {tgt:.0f}%，照现在的速度只到约 {at:.0f}%。"
                  f"这一段还能多花约 {tgt - at:.0f}%（每小时约 {cap:.2f}%），请把卡在额度上的、能见成果的活放出来。")
             out.append('【加活】' + m); ntc.append('【加活】' + m)
         hi, lo = 0, 100
