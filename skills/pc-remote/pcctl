@@ -75,16 +75,35 @@ Add-Type 'using System;using System.Runtime.InteropServices;public class W{[DllI
 function Clk($d,$u){[W]::mouse_event($d,0,0,0,[UIntPtr]::Zero);Start-Sleep -m 40;[W]::mouse_event($u,0,0,0,[UIntPtr]::Zero)}
 PS
 )
-run(){ tsx sh $HOST "$PRE
+# 在笔记本上执行一段脚本。等老板停手在 mini 上进行（12-10）：笔记本那边每次只看一眼（PCCTL_IDLE_MAX=0），老板在用就立刻返回 FGBUSY，
+# mini 隔 10 秒再试，直到总等待超过 PCCTL_IDLE_MAX（默认 600）秒——以前在笔记本上原地等最多 10 分钟，几个会话同时等就把桌面助手的
+# 8 个命令位占满（笔记本重启后老板在用电脑时出现过）。每条命令还带 tsx --timeout，笔记本上卡住的命令到时被结束，不会一直占位。
+_rt(){ local t0=$SECONDS e rc said=0 max=${PCCTL_IDLE_MAX:-600} last=0 extra
+  e=$(mktemp)
+  while :; do
+    (( SECONDS - t0 >= max )) && last=1
+    extra="\$env:PCCTL_IDLE_MAX='0'"; [[ $last = 1 && $PCCTL_IDLE_TIMEOUT = go ]] && extra="$extra; \$env:PCCTL_IDLE_TIMEOUT='go'"
+    tsx sh $HOST --timeout ${PCCTL_TSX_TIMEOUT:-300} "$PRE
+$extra
 ${PCCTL_IDLE:+\$env:PCCTL_IDLE='$PCCTL_IDLE'}
-${PCCTL_IDLE_MAX:+\$env:PCCTL_IDLE_MAX='$PCCTL_IDLE_MAX'}
-${PCCTL_IDLE_TIMEOUT:+\$env:PCCTL_IDLE_TIMEOUT='$PCCTL_IDLE_TIMEOUT'}
-$1" }
+$1" 2>$e && rc=0 || rc=$?
+    if [[ $rc != 0 ]] && grep -q FGBUSY $e; then
+      if [[ $last = 0 ]]; then
+        [[ $said = 0 ]] && { echo "[前台] 老板正在用电脑，等他停手 ${PCCTL_IDLE:-20} 秒再操作（最多等 $max 秒；在 mini 上等，不占笔记本命令位）…" >&2; said=1; }
+        sleep 10; continue
+      fi
+      echo "FGBUSY 老板一直在用电脑（等了 $((SECONDS - t0)) 秒），这次没有动手，过一会儿再试" >&2; rm -f $e; return $rc
+    fi
+    [[ $said = 1 && $rc = 0 ]] && echo "[前台] 老板停手了（等了 $((SECONDS - t0)) 秒），开始操作" >&2
+    grep -v '^\[前台\] 老板正在用电脑' $e >&2 || true
+    rm -f $e; return $rc
+  done }
+run(){ _rt "$1"; }
 cmd=$1; shift || true
 fg_sync
 case $cmd in
   _sync)  exit 0 ;;
-  lock)   N=${1:-300}; lock_get $(( N + ${PCCTL_IDLE_MAX:-600} + 60 ))   # 等老板停手期间也占着，别人别插进来
+  lock)   N=${1:-300}; lock_get $(( N + ${PCCTL_IDLE_MAX:-600} + 60 ))   # 等老板停手期间也占着 mini 上的锁，别人别插进来（笔记本命令位不占）
           if ! run "FgBegin '$SESS' $N" | tr -d '\r'; then lock_rel; echo "老板一直在用电脑，没有占用（这次不动手，过一会儿再试）" >&2; exit 75; fi
           mkdir "$LK.d" 2>/dev/null && { echo "$SESS $(( $(date +%s) + N ))" > "$LK"; rmdir "$LK.d"; }
           echo "已占用鼠标键盘 $N 秒（会话 $SESS），做完记得 pcctl unlock"; exit 0 ;;
@@ -104,13 +123,9 @@ esac
 if [ "$cmd" != shot ]; then
   # 单条命令：自己没占着就临时排队占用；做完锁再留 PCCTL_LEASE 秒给本会话（期间焦点不还，接着的命令不会被插队），到期由守护进程还焦点
   if held_by_me; then FGB="FgBegin '$SESS' 60"; FGE="FgMark"; else lock_get $(( ${PCCTL_IDLE_MAX:-600} + 120 )); trap 'lock_lease' EXIT; FGB="FgBegin '$SESS' 120"; FGE="FgMark; FgLease '$SESS' ${PCCTL_LEASE:-15}"; fi
-  run(){ tsx sh $HOST "$PRE
-${PCCTL_IDLE:+\$env:PCCTL_IDLE='$PCCTL_IDLE'}
-${PCCTL_IDLE_MAX:+\$env:PCCTL_IDLE_MAX='$PCCTL_IDLE_MAX'}
-${PCCTL_IDLE_TIMEOUT:+\$env:PCCTL_IDLE_TIMEOUT='$PCCTL_IDLE_TIMEOUT'}
-$FGB
+  run(){ _rt "$FGB
 $1
-$FGE" }
+$FGE"; }
 fi
 case $cmd in
   shot)   # 文件名带会话和进程号：几个会话同时截图不会互相覆盖

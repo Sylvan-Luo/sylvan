@@ -757,6 +757,13 @@ if __name__ == "__main__":
         except Exception:
             pass
         app = App()
+        if "--smoke" in sys.argv:        # 体检：起到主界面、等大脑在线就退出；不开始、不采音
+            def smoke():
+                t0 = time.time()
+                while time.time() - t0 < 40 and not app.link.connected.is_set(): time.sleep(0.2)
+                logf("smoke", "OK 主界面已起、大脑在线" if app.link.connected.is_set() else "FAIL 40 秒内没连上大脑")
+                app.events.put(("ui", "quit"))
+            threading.Thread(target=smoke, daemon=True).start()
         if "--demo-mock" in sys.argv:    # 测试：静音跑一场模拟面试（注入文字回答），最后出点评页
             os.environ["CALLCUE_TTS_VOL"] = "0"; os.environ["CALLCUE_DEMO"] = "1"
             app.mode.set("模拟面试官")

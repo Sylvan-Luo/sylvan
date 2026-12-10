@@ -287,7 +287,7 @@ def alert(d):
         at = d['used_pct'] + d['rate3h'] * hu
         hi = lo = at + plan['after']
     f5 = d['five_hour']['used'] * 100
-    if d['hours_left'] > 3 and now - d['cycle_start'] > 24 * 3600 and lo < 85 and due('low', 3 * 3600):  # 新周期头 24 小时数据不足，不报加活
+    if d['hours_left'] > 3 and now - d['cycle_start'] > 24 * 3600 and d['used_pct'] < 95 * (now - d['cycle_start']) / WEEK - 3 and lo < 85 and due('low', 3 * 3600):  # 新周期头 24 小时数据不足，不报加活
         extra = target - lo
         m = (f"照现在的速度重置时只用到约 {lo:.0f}%（目标 95%），还能多花约 {extra:.0f}%：请各组加活、多开员工，"
              f"优先能带来收入的（获客、样品、打磨产品）。参考：{extra_split(d, extra)}。"
@@ -303,6 +303,7 @@ def alert(d):
     for gn, G in d['groups'].items():
         b = G.get('budget')
         if b is None or (plan and now < plan['until']): continue  # 冲刺期集中花，不按线性节奏报超支
+        if bud.get('ack', {}).get(gn, 0) > now: continue  # 已有约定（见 budget.md 调配记录），到期前不重复报
         over = (G['remain'] < 0) if plan else (G['ahead'] > max(1.0, 0.3 * b))  # 冲刺过后只报真超预算
         if over and due('over:' + gn, 6 * 3600):
             out.append(f"【{gn} 超节奏】预算 {b}%，应花 {G['should']:.1f}%，实际 {G['sinceb']:.1f}%（剩 {G['remain']:.1f}%）。")

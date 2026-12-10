@@ -67,7 +67,8 @@ function EnsureGuard {
   $hb = "$FGD\guard.hb"
   if ((Test-Path $hb) -and ((Get-Date) - (Get-Item $hb).LastWriteTime).TotalSeconds -lt 20) { return }
   # 独立进程（tsx sh 结束时不会被连带结束）
-  Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = "wscript.exe `"$FGD\guard.vbs`"" } | Out-Null
+  # 12-10：WMI 刚开机/忙时可能卡很久，限 10 秒，别占着笔记本命令位
+  Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = "wscript.exe `"$FGD\guard.vbs`"" } -OperationTimeoutSec 10 | Out-Null
 }
 # pcweb front：把专用 Chrome 里标题为 $title 的标签所在窗口真正调到前台（先等老板停手），并告诉守护进程 $sec 秒内别把它压回去
 function FgFront($title, $sec) { FgLoad;
