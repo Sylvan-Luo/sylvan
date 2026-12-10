@@ -166,7 +166,12 @@ ${NOPRE:-Pre}
 $A" }
 b64(){ printf '%s' "$1" | base64 }
 dec(){ echo "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$(b64 "$1")'))" }
+# 笔记本在不在线（12-10）：命令窗口会话有自己的通道就信它；否则看会话台的 pickwin 能不能找到一条连着的窗口通道。
+# 不在线时 tsx 会退回旧 ssh，带 --timeout 会报“mac: illegal option -- -”，员工以为工具坏了——所以先查、直接说清楚。
+laptop_ok(){ [[ -n ${CLAUDEHUB_WINDOW:-} ]] && return 0; [[ -x $HOME/claude-ui/shim/pickwin ]] || return 0; [[ -n $($HOME/claude-ui/shim/pickwin 2>/dev/null) ]]; }
+OFFLINE_MSG='笔记本没连着（合盖或会话台窗口关了），等它连回来再试（可以后台跑 pcwait，连上会通知你）'
 cmd=$1; shift || true
+laptop_ok || { echo "$OFFLINE_MSG" >&2; exit 2; }
 case $cmd in
   start)
     U=${1:-about:blank}
