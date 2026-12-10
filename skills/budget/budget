@@ -11,6 +11,7 @@
   budget adj 组名 +数 [--from 机动池|应急] "原因"   给某组追加预算（从机动池或应急扣；不重置进度），记进 budget.md「调配记录」
   budget daymd          把今天（北京）各组用量写进 budget.md 顶部「今日用量与产出」一节（产出栏留给组长填）
   budget dayend 日期 HH:MM   哨兵用：到点（北京）刷新 daymd 并 budget tell 各组长一次今日用量+收尾提醒，之后不再发；不打印（不叫醒）
+  budget at YYYY-MM-DD HH:MM "提醒"   哨兵用：到点（北京）打印一次提醒（叫醒本会话），之后不再打印
   budget alert           给哨兵 cui-watch check 用：只在 新周期 / 每天一次例行 / 某组明显超支 / 照现速撑不到重置 时打印
 
 原理：从 ~/.claude/projects/**.jsonl 的 assistant usage 按 Opus 价格加权（相对值）累加，
@@ -282,7 +283,22 @@ def alert(d):
     target = 95.0
     lo = max(d['proj3h'], d['proj24h']); hi = d['proj3h']
     plan = bud.get('plan') or {}
-    if plan and now < plan['until']:  # 冲刺：until 前集中花，之后只留 after% 日常运转
+    phases = [ph for ph in plan.get('phases', []) if ph[0] > now]
+    if phases:  # 时段预算：[阶段结束时间, 到那时累计用量目标, 名字]
+        end, tgt, name = phases[0]
+        hu = (end - now) / 3600
+        at = d['used_pct'] + d['rate3h'] * hu
+        cap = max(0.0, tgt - d['used_pct']) / max(0.5, hu)
+        if at > tgt + 3 and due('high', 3 * 3600):
+            m = (f"按时段预算，「{name}」到 {fmt_t(end)} 累计用量目标是 {tgt:.0f}%；近 3 小时约 {d['rate3h']:.1f}%/小时，"
+                 f"照这样到时会用到约 {at:.0f}%，会挤占后面时段。请放慢到每小时约 {cap:.2f}% 以内，先保在岗监控和老板交代的活。")
+            out.append('【放慢】' + m); ntc.append('【放慢】' + m)
+        if at < tgt - 5 and hu > 3 and due('low', 3 * 3600):
+            m = (f"按时段预算，「{name}」到 {fmt_t(end)} 累计用量目标是 {tgt:.0f}%，照现在的速度只到约 {at:.0f}%。"
+                 f"这一段还能多花约 {tgt - at:.0f}%（每小时约 {cap:.2f}%），请把卡在额度上的、能见成果的活放出来。")
+            out.append('【加活】' + m); ntc.append('【加活】' + m)
+        hi, lo = 0, 100
+    elif plan.get('until') and now < plan['until']:  # 冲刺：until 前集中花，之后只留 after% 日常运转
         hu = (plan['until'] - now) / 3600
         at = d['used_pct'] + d['rate3h'] * hu
         hi = lo = at + plan['after']
@@ -302,7 +318,7 @@ def alert(d):
         out.append('【5 小时窗口】' + m); ntc.append('【5 小时窗口】' + m)
     for gn, G in d['groups'].items():
         b = G.get('budget')
-        if b is None or (plan and now < plan['until']): continue  # 冲刺期集中花，不按线性节奏报超支
+        if b is None or (plan.get('until') and now < plan['until']): continue  # 冲刺期集中花，不按线性节奏报超支
         if bud.get('ack', {}).get(gn, 0) > now: continue  # 已有约定（见 budget.md 调配记录），到期前不重复报
         over = (G['remain'] < 0) if plan else (G['ahead'] > max(1.0, 0.3 * b))  # 冲刺过后只报真超预算
         if over and due('over:' + gn, 6 * 3600):
@@ -447,6 +463,16 @@ def main():
         print('全公司今日', round(daymd(collect()), 1)); return
     if a and a[0] == 'dayend':
         dayend(a[1], a[2]); return
+    if a and a[0] == 'at':
+        day, hhmm, msg = a[1], a[2], a[3]
+        nb = time.gmtime(time.time() + 8 * 3600)
+        if (time.strftime('%Y-%m-%d', nb), time.strftime('%H:%M', nb)) < (day, hhmm): return
+        st_f = os.path.expanduser('~/.cache/budget/alert.json')
+        try: st = json.load(open(st_f))
+        except Exception: st = {}
+        k = f'at:{day} {hhmm}'
+        if st.get(k): return
+        st[k] = int(time.time()); json.dump(st, open(st_f, 'w')); print(msg); return
     if a and a[0] == 'adj':
         adj([x for x in a[1:] if x != '--from']); return
     if a and a[0] == 'tell':
