@@ -130,6 +130,27 @@ def cdn_download(media, hexkey=None):
     return data
 
 
+QUOTA_FILE = os.path.expanduser('~/.local/state/wxbot/sendcount.json')
+QUOTA_HINT = 10   # 社区资料：每个 context_token（老板发一条消息刷新一次）大约只能下发 10 条，超了返回 ret=-2
+
+
+def quota_note(ctx, ok):
+    """记下老板上次发消息之后已经下发了几条（按 context_token 区分，老板一说话就换新 token、计数归零）。"""
+    try:
+        q = jload(QUOTA_FILE, {})
+        k = hashlib.sha1((ctx or '').encode()).hexdigest()[:12]
+        if q.get('k') != k:
+            q = {'k': k, 'sent': 0, 'failed': 0}
+        q['sent' if ok else 'failed'] += 1
+        q['at'] = time.time()
+        with open(QUOTA_FILE + '.tmp', 'w') as f:
+            json.dump(q, f)
+        os.replace(QUOTA_FILE + '.tmp', QUOTA_FILE)
+        return q
+    except Exception:
+        return {}
+
+
 def send_raw(acc, to, item, ctx):
     body = {'msg': {'from_user_id': '', 'to_user_id': to, 'client_id': 'wxbot-' + uuid.uuid4().hex,
                     'message_type': 2, 'message_state': 2, 'item_list': [item]}}
@@ -140,9 +161,16 @@ def send_raw(acc, to, item, ctx):
         try:
             r = ilink('ilink/bot/sendmessage', body, acc['token'], base=acc.get('base'))
             if r.get('ret') in (None, 0):
+                quota_note(ctx, True)
                 return r
             last = RuntimeError('sendmessage ret=%s %s' % (r.get('ret'), r.get('errmsg') or ''))
             if r.get('ret') == STALE:
+                break
+            if r.get('ret') == -2:                 # 额度用完（或 token 过期），重试没用
+                q = quota_note(ctx, False)
+                last = RuntimeError('sendmessage ret=-2 %s —— 微信 ClawBot 这一轮的下发额度用完了（老板上次在微信里发消息后已发出 %s 条，上限约 %d 条）。'
+                                    '需要老板在手机微信里给 ClawBot 随便发一句话（比如“在”）续期，之后才能再发；别连续重试。'
+                                    % (r.get('errmsg') or '', q.get('sent', '?'), QUOTA_HINT))
                 break
         except (urllib.error.URLError, socket.timeout, OSError) as e:
             last = e
@@ -814,6 +842,10 @@ def cmd_status(args):
     print('当前对话：%s' % (st.get('cur') or '（无）'))
     if st.get('ctx_at'):
         print('用户上次发消息：%s' % time.strftime('%m-%d %H:%M', time.localtime(st['ctx_at'])))
+    q = jload(QUOTA_FILE, {})
+    if q:
+        print('本轮下发（老板上次发消息后，命令行发送计数）：成功 %s 条，失败 %s 条（上限约 %d 条；用完要老板在微信里发一句话续期）'
+              % (q.get('sent', 0), q.get('failed', 0), QUOTA_HINT))
     try:
         with open(LOGF) as f:
             print('—— 最近日志 ——\n' + ''.join(f.readlines()[-8:]), end='')

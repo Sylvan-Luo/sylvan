@@ -305,13 +305,14 @@ def alert(d):
         hu = (end - now) / 3600
         at = d['used_pct'] + d['rate3h'] * hu
         cap = max(0.0, tgt - d['used_pct']) / max(0.5, hu)
-        if at > tgt + 3 and due('high', 3 * 3600):
+        if at > tgt + (1 if len(phases) == 1 else 3) and d['rate3h'] * 3 >= 2 and due('high', 3 * 3600):  # rate.json 是整数百分比，3 小时只涨 1 点算噪声
             m = (f"按时段预算，「{name}」到北京 {time.strftime('%m-%d %H:%M', time.gmtime(end + 8 * 3600))} 累计用量目标是 {tgt:.0f}%；近 3 小时约 {d['rate3h']:.1f}%/小时，"
                  f"照这样到时会用到约 {at:.0f}%，会挤占后面时段。请放慢到每小时约 {cap:.2f}% 以内，先保在岗监控和老板交代的活。")
             out.append('【放慢】' + m); ntc.append('【放慢】' + m)
-        if at < tgt - 5 and hu > 3 and due('low', 3 * 3600):
+        if at < tgt - 5 and hu > 3 and '周六' not in name and '周末' not in name and 12 <= time.gmtime(now + 8 * 3600).tm_hour < 22 and due('low', 3 * 3600):  # 北京夜里不发加活
             m = (f"按时段预算，「{name}」到北京 {time.strftime('%m-%d %H:%M', time.gmtime(end + 8 * 3600))} 累计用量目标是 {tgt:.0f}%，照现在的速度只到约 {at:.0f}%。"
-                 f"这一段还能多花约 {tgt - at:.0f}%（每小时约 {cap:.2f}%），请把卡在额度上的、能见成果的活放出来。")
+                 f"这一段还能多花约 {tgt - at:.0f}%，但要分批：接下来 3 小时每组最多多花 {min(0.5, (tgt - at) / 10):.1f}%，全公司每小时别超过 {cap:.2f}%；"
+                 f"把卡在额度上、能见成果的活一件件放，别一起开。")
             out.append('【加活】' + m); ntc.append('【加活】' + m)
         hi, lo = 0, 100
     elif plan.get('until') and now < plan['until']:  # 冲刺：until 前集中花，之后只留 after% 日常运转
