@@ -214,7 +214,9 @@ def collect(day=None):
             'budget_set_at': bud['set_at'] if bud else None, 'reserve': (bud or {}).get('reserve'),
             'elapsed_frac': round(frac, 3), 'phase': next(({'end': ph[0], 'target': ph[1], 'name': ph[2]} for ph in plan.get('phases', []) if ph[0] > now), None), 'rate3h': round(r3, 2), 'rate_src': src, 'rate24h': round(r24, 2),
             'proj3h': round(used7 + r3 * hl, 1), 'proj24h': round(used7 + r24 * hl, 1),
-            'day': time.strftime('%Y-%m-%d', time.gmtime(d0 + 8 * 3600)), 'groups': groups}
+            'day': time.strftime('%Y-%m-%d', time.gmtime(d0 + 8 * 3600)), 'groups': groups,
+            'hardline': (lambda hl: hl and {'per_day': hl['per_day'], 'buffer': hl['buffer'],
+                         'cap': round(min(100.0, (now - start) / 86400 * hl['per_day'] + hl['buffer']), 1)})((bud or {}).get('hardline'))}
 
 
 def fmt_t(t):
@@ -225,7 +227,11 @@ def show(d, only=None):
     f5 = d['five_hour']
     print(f"7 天额度：已用 {d['used_pct']}%  剩 {d['left_pct']}%  重置 {fmt_t(d['reset'])}（多伦多时间，还有 {d['hours_left']} 小时）"
           f"  | 5 小时窗口：已用 {f5['used']*100:.0f}% 重置 {fmt_t(f5['reset'])}")
-    if d.get('phase'):
+    if d.get('hardline'):
+        h = d['hardline']
+        print(f"效率优先（老板 12-17）：硬线 = 已过天数×{h['per_day']}% + {h['buffer']}% = 现在 {h['cap']}%；全公司已用 {d['used_pct']}%（"
+              + ('离硬线还有 %.1f%%）' % (h['cap'] - d['used_pct']) if d['used_pct'] < h['cap'] else '已到硬线，请放慢）') + "；各组预算只作参考")
+    elif d.get('phase'):
         ph = d['phase']
         print(f"时段预算：当前「{ph['name']}」到 {time.strftime('%m-%d %H:%M', time.gmtime(ph['end'] + 8 * 3600))}（北京），累计用量目标 {ph['target']}%（应花按这一段的份额线性算）；储备 {d['reserve']}%")
     elif d['budget_set_at']:
@@ -242,7 +248,9 @@ def show(d, only=None):
     for gn, G in gs:
         b = G.get('budget')
         pace = ''
-        if b is not None:
+        if b is not None and d.get('hardline'):
+            pace = '参考'
+        elif b is not None:
             a = G['ahead']
             pace = '正常' if abs(a) < max(1.0, 0.15 * b) else (f'花快了 {a:+.1f}' if a > 0 else f'落后 {a:+.1f}（可多做）')
         bs = lambda x: f"{x:7.1f}" if x is not None else '      -'
@@ -300,6 +308,14 @@ def alert(d):
     lo = max(d['proj3h'], d['proj24h']); hi = d['proj3h']
     plan = bud.get('plan') or {}
     phases = [ph for ph in plan.get('phases', []) if ph[0] > now]
+    hl = d.get('hardline')
+    if hl:  # 效率优先：只看全公司硬线
+        phases = []
+        if d['used_pct'] >= hl['cap'] - 2 and d['rate3h'] * 3 >= 2 and due('high', 3 * 3600):
+            m = (f"全公司已用 {d['used_pct']}%，硬线（已过天数×{hl['per_day']}%+{hl['buffer']}%）现在是 {hl['cap']}%，"
+                 f"快到了。请各组先保老板交代的活和在岗监控，其余稍后再开。")
+            out.append('【放慢】' + m); ntc.append('【放慢】' + m)
+        hi, lo = 0, 100
     if phases:  # 时段预算：[阶段结束时间, 到那时累计用量目标, 名字]
         end, tgt, name = phases[0]
         hu = (end - now) / 3600
@@ -335,7 +351,7 @@ def alert(d):
         out.append('【5 小时窗口】' + m); ntc.append('【5 小时窗口】' + m)
     for gn, G in d['groups'].items():
         b = G.get('budget')
-        if b is None or (plan.get('until') and now < plan['until']): continue  # 冲刺期集中花，不按线性节奏报超支
+        if b is None or hl or (plan.get('until') and now < plan['until']): continue  # 效率优先：组级不报  # 冲刺期集中花，不按线性节奏报超支
         if bud.get('ack', {}).get(gn, 0) > now: continue  # 已有约定（见 budget.md 调配记录），到期前不重复报
         over = (G['remain'] < 0) if plan else (G['ahead'] > max(1.0, 0.3 * b))  # 冲刺过后只报真超预算
         if over and due('over:' + gn, 6 * 3600):
