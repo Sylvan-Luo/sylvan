@@ -215,8 +215,8 @@ def collect(day=None):
             'elapsed_frac': round(frac, 3), 'phase': next(({'end': ph[0], 'target': ph[1], 'name': ph[2]} for ph in plan.get('phases', []) if ph[0] > now), None), 'rate3h': round(r3, 2), 'rate_src': src, 'rate24h': round(r24, 2),
             'proj3h': round(used7 + r3 * hl, 1), 'proj24h': round(used7 + r24 * hl, 1),
             'day': time.strftime('%Y-%m-%d', time.gmtime(d0 + 8 * 3600)), 'groups': groups,
-            'hardline': (lambda hl: hl and {'per_day': hl['per_day'], 'buffer': hl['buffer'],
-                         'cap': round(min(100.0, (now - start) / 86400 * hl['per_day'] + hl['buffer']), 1)})((bud or {}).get('hardline'))}
+            'hardline': (lambda hl: hl and {'per_day': hl.get('per_day'), 'buffer': hl.get('buffer'), 'fixed': hl.get('fixed'),
+                         'cap': hl['fixed'] if hl.get('fixed') else round(min(100.0, (now - start) / 86400 * hl['per_day'] + hl['buffer']), 1)})((bud or {}).get('hardline'))}
 
 
 def fmt_t(t):
@@ -229,7 +229,7 @@ def show(d, only=None):
           f"  | 5 小时窗口：已用 {f5['used']*100:.0f}% 重置 {fmt_t(f5['reset'])}")
     if d.get('hardline'):
         h = d['hardline']
-        print(f"效率优先（老板 12-17）：硬线 = 已过天数×{h['per_day']}% + {h['buffer']}% = 现在 {h['cap']}%；全公司已用 {d['used_pct']}%（"
+        print((f"放开干（老板 12-19）：硬线 = 重置前累计 {h['cap']}%；" if h.get('fixed') else f"效率优先（老板 12-17）：硬线 = 已过天数×{h['per_day']}% + {h['buffer']}% = 现在 {h['cap']}%；") + f"全公司已用 {d['used_pct']}%（"
               + ('离硬线还有 %.1f%%）' % (h['cap'] - d['used_pct']) if d['used_pct'] < h['cap'] else '已到硬线，请放慢）') + "；各组预算只作参考")
     elif d.get('phase'):
         ph = d['phase']
@@ -315,6 +315,11 @@ def alert(d):
             m = (f"全公司已用 {d['used_pct']}%，硬线（已过天数×{hl['per_day']}%+{hl['buffer']}%）现在是 {hl['cap']}%，"
                  f"快到了。请各组先保老板交代的活和在岗监控，其余稍后再开。")
             out.append('【放慢】' + m); ntc.append('【放慢】' + m)
+        lowp = max(d['proj3h'], d['proj24h'])
+        if d['hours_left'] > 12 and lowp < 80 and 12 <= time.gmtime(now + 8 * 3600).tm_hour < 22 and due('low', 12 * 3600):
+            m = (f"照近 24 小时的速度，重置时全公司只用到约 {lowp:.0f}%，会浪费约 {95 - lowp:.0f}%。效率优先：有能出成果的活就放出来，"
+                 f"不用申请；只看全公司硬线（现在 {hl['cap']}%）和 5 小时窗口。")
+            out.append('【加活】' + m); ntc.append('【加活】' + m)
         hi, lo = 0, 100
     if phases:  # 时段预算：[阶段结束时间, 到那时累计用量目标, 名字]
         end, tgt, name = phases[0]
