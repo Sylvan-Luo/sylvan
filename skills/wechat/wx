@@ -4,7 +4,7 @@
 
   wx status              监看状态、当前未读的私聊
   wx inbox [N]           最近 N 条（默认 20）私聊新消息提醒
-  wx send 名字 内容       给私聊好友发一条消息（群聊一律拒绝）。⚠ 先给用户看收件人和原文，用户确认了才执行
+  wx send 名字 内容       给私聊好友发一条消息（群聊默认拒绝；只有 group-allow.txt 白名单里的群可发，加群要后勤组长批）。⚠ 先给用户看收件人和原文，用户确认了才执行
   wx send 名字 内容 --dry 只在输入框里试填、截图、再清空，不发送
   wx sendfile 名字 文件   给私聊好友发一个文件（文件是 mini 上的本地路径，自动推到笔记本再发）。--dry 只粘贴不发
   wx addfriend 号 验证语 [备注] 加好友：搜微信号/手机号→名片→填验证语→发申请。⚠ 加好友前先给用户确认；--dry 只填好不发
@@ -139,6 +139,55 @@ def addfriend_send(kw, msg, extra):
         return {'ok': True, 'sent': True, 'to': kw, 'msg': '已发送给「%s」的好友申请（申请框已关闭；pcctl 真实鼠标点击 %s）' % (kw, how)}
     return {'ok': False, 'sent': False, 'to': kw,
             'msg': 'pcctl 点了两次绿色“确定”（%s）申请框都没关，判定没发出去，已取消（看笔记本 add_7_click.png）——请别重试，告诉后勤' % how}
+
+
+ALLOW = os.path.join(TOOL, 'group-allow.txt')
+WXR = os.path.join(HOME, 'tools', 'wechat-read', 'wxr')
+
+
+def group_allow():
+    try:
+        return [l.strip() for l in open(ALLOW, encoding='utf-8') if l.strip() and not l.lstrip().startswith('#')]
+    except OSError:
+        return []
+
+
+def wxr_json(*args, timeout=240):
+    r = subprocess.run([WXR] + list(args) + ['--json'], capture_output=True, text=True, timeout=timeout)
+    line = [l for l in r.stdout.splitlines() if l.strip().startswith('{')]
+    return json.loads(line[-1]) if line else None
+
+
+def confirm_group(name):
+    """白名单群发送前：用 wxr（微信数据库）确认这个名字恰好对应一个群（@chatroom）。返回 (ok, 说明)。"""
+    d = wxr_json('recent', '200', '--all')
+    if not d or not d.get('ok'):
+        return False, 'wxr 读不到微信会话列表，没法确认「%s」是群，不发' % name
+    hit = [x for x in d.get('sessions', []) if x.get('name') == name]
+    if len(hit) != 1:
+        return False, '最近会话里名字叫「%s」的有 %d 个（要恰好 1 个），不发' % (name, len(hit))
+    if hit[0].get('kind') != 'group' or not str(hit[0].get('username', '')).endswith('@chatroom'):
+        return False, '「%s」在微信数据库里不是群（kind=%s），不按白名单群发' % (name, hit[0].get('kind'))
+    return True, hit[0]['username']
+
+
+def verify_group_sent(name, text, t0):
+    """真发后核对：群里最新有一条我发的、内容一致的消息；同一时段其他聊天没有我发出的新消息。"""
+    out = {'in_group': False, 'others': []}
+    for _ in range(3):
+        d = wxr_json('read', name, '5', '--all')
+        ms = (d or {}).get('messages', []) if isinstance(d, dict) else []
+        if any(m.get('who') == 'me' and m.get('ts', 0) >= t0 - 5 and (m.get('text') or '').strip() == text.strip() for m in ms):
+            out['in_group'] = True; break
+        time.sleep(5)
+    rec = wxr_json('recent', '60', '--all') or {}
+    for x in rec.get('sessions', []):
+        if x.get('name') == name or x.get('ts', 0) < t0 - 5:
+            continue
+        d = wxr_json('read', x.get('username') or x.get('name'), '3', '--all') or {}
+        if any(m.get('who') == 'me' and m.get('ts', 0) >= t0 - 5 for m in d.get('messages', [])):
+            out['others'].append(x.get('name'))
+    return out
 
 
 def sendfile(name, path, dry=False, extra=()):
@@ -402,8 +451,24 @@ def main():
         tm = [x for x in a if x.startswith('--test-mismatch=')]
         if tm and args[0] not in ('文件传输助手', 'filehelper'):
             raise SystemExit('--test-mismatch 只能对 文件传输助手 用')
+        text = ' '.join(args[1:]) if len(args) > 2 else args[1]
+        extra = []
+        if args[0] in group_allow():        # 白名单群（12-21）：先用微信数据库确认它确实是群
+            ok, why = confirm_group(args[0])
+            if not ok:
+                print(json.dumps({'ok': False, 'msg': why}, ensure_ascii=False, indent=1)); sys.exit(1)
+            extra = ['--group-ok']
+        t0 = time.time()
         with fg_lock():
-            r = agent('send', b64(args[0]), b64(' '.join(args[1:]) if len(args) > 2 else args[1]), *(['--dry'] if '--dry' in a else []), *tm, timeout=90)
+            r = agent('send', b64(args[0]), b64(text), *(['--dry'] if '--dry' in a else []), *tm, *extra, timeout=90)
+        if extra and r.get('ok') and not r.get('dry'):
+            v = verify_group_sent(args[0], text, t0)
+            r['wxr_check'] = v
+            if not v['in_group'] or v['others']:
+                r['msg'] += '；wxr 核对异常：' + ('群里没查到这条' if not v['in_group'] else '') + (('，其他聊天也多了我发的消息：' + '、'.join(v['others'])) if v['others'] else '') + '——请马上告诉后勤'
+            else:
+                r['msg'] += '；wxr 已核对：群里有这条，其他聊天没有多消息'
+
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'sendfile':
         args = [x for x in a[1:] if x != '--dry' and not x.startswith('--test-mismatch=')]

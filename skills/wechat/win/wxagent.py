@@ -4,7 +4,7 @@
 用法（一般由 mini 上的 ~/tools/wechat/wx 调用，不用手敲）：
   python wxagent.py scan                 读一次会话列表，打印 JSON
   python wxagent.py loop [秒=4]          常驻：每隔几秒 scan，发现私聊新消息写进 feed.json
-  python wxagent.py send <名字b64> <内容b64> [--dry]   给私聊好友发一条消息（群聊一律拒绝）
+  python wxagent.py send <名字b64> <内容b64> [--dry]   给私聊好友发一条消息（群聊默认拒绝；--group-ok 由 wx 在白名单群时传入）
   python wxagent.py read <名字b64>       打开某个私聊，读出可见的最近消息（会把它标成已读）
   python wxagent.py shot                 把微信窗口截图存成 shot.png
 
@@ -728,6 +728,12 @@ def canon_name(name):
     return FILEHELPER if n.lower() in ('filehelper', 'file transfer', FILEHELPER) else n
 
 
+def group_title_ok(title, name):
+    """白名单群（12-21）：标题必须是「群名(人数)」——带人数才算确认是群，去掉人数后和群名一字不差（只去空格，不做 OCR 容错）。"""
+    m = re.match(r'^(.*?)[\(（](\d+)[\)）]$', re.sub(r'\s', '', title or ''))
+    return bool(m) and m.group(1) == re.sub(r'\s', '', name)
+
+
 def title_ok(title, name):
     """聊天标题和要找的名字完全一致。文件传输助手只认一字不差（去空格后全等），不做任何 OCR 容错。"""
     if name == FILEHELPER:
@@ -740,7 +746,7 @@ TEST_MISMATCH = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--te
 TEST_STAGE = {'粘贴前复核': 'pre_paste', '发送前复核': 'pre_enter'}
 
 
-def recheck(h, name, why):
+def recheck(h, name, why, group=False):
     """粘贴前 / 按回车前再核一次：微信主窗口在前台、当前聊天标题完全一致、不是群。返回 None 表示通过，否则是原因。"""
     if TEST_MISMATCH and name == FILEHELPER and TEST_STAGE.get(why) == TEST_MISMATCH:
         name = '后勤测试不存在的名字ZZ'
@@ -748,6 +754,10 @@ def recheck(h, name, why):
     if f != h:
         return '%s：前台已经不是微信主窗口（是「%s」），已停止' % (why, win32gui.GetWindowText(f)[:30])
     title, _, _ = chat_header(h)
+    if group:
+        if not group_title_ok(title, name):
+            return '%s：当前聊天标题是「%s」，不是白名单群「%s」（要求「群名(人数)」一字不差），已停止' % (why, title, name)
+        return None
     if re.search(r'[\(（]\d+[\)）]$', title):
         return '%s：当前聊天是群聊「%s」，已停止' % (why, title)
     if not title_ok(title, name):
@@ -800,7 +810,7 @@ def busy():
         return False
 
 
-def open_chat(name):
+def open_chat(name, group=False):
     """点会话列表上方的放大镜，搜 name，在“联系人/功能/最常使用”里找完全同名的一项点开。
     返回 (ok, 说明, 窗口句柄, 打开前的前台窗口)。"""
     name = canon_name(name)
@@ -836,7 +846,8 @@ def open_chat(name):
         return False, '没能把微信切到前台', h, prev
     time.sleep(0.3)
     title, _, _ = chat_header(h)          # 切到前台、画面稳定后再读标题（12-21：刚挪回屏幕时读到的标题可能不准，白白多搜一次）
-    if not title_ok(title, name):
+    tok = (lambda tt: group_title_ok(tt, name)) if group else (lambda tt: title_ok(tt, name))
+    if not tok(title):
         l, t, r, b = win32gui.GetWindowRect(h)
         before = set(popup_windows(h))
         if not L.click_in(h, l + lay.list_right - 62 * s, t + 55 * s):
@@ -886,7 +897,10 @@ def open_chat(name):
             tt = txt.replace(' ', '')
             if tt in SECTION_WORDS or tt.startswith('搜索网络'):
                 sec = tt; continue
-            if sec in OK_SECTIONS and title_ok(tt, name):
+            if group:
+                if sec == '群聊' and re.sub(r'\s', '', tt) == re.sub(r'\s', '', name):   # 白名单群：只认“群聊”分区里一字不差的
+                    target = (x + w / 2, y + hh / 2); break
+            elif sec in OK_SECTIONS and title_ok(tt, name):
                 target = (x + w / 2, y + hh / 2); break
         if not target:
             L.key(win32con.VK_ESCAPE)
@@ -897,6 +911,10 @@ def open_chat(name):
             return False, '搜索结果的位置不在微信窗口上（被别的窗口挡住），没有点', h, prev
         time.sleep(1.0)
     title, img, lay = chat_header(h)
+    if group:
+        if not group_title_ok(title, name):
+            return False, '打开的聊天标题是「%s」，不是白名单群「%s」（要求「群名(人数)」一字不差），已停止' % (title, name), h, prev
+        return True, title, h, prev
     if re.search(r'[\(（]\d+[\)）]$', title):
         return False, '打开的是群聊「%s」，拒绝' % title, h, prev
     if not title_ok(title, name):
@@ -929,12 +947,12 @@ def restore_fg(prev):
             hide_offscreen(h)
 
 
-def send(name, text, dry=False):
+def send(name, text, dry=False, group=False):
     conf = load_conf()
     name = canon_name(name)
-    if name in conf['groups']:
+    if name in conf['groups'] and not group:
         return {'ok': False, 'msg': '「%s」在群聊名单里，不发' % name}
-    ok, msg, h, prev = open_chat(name)
+    ok, msg, h, prev = open_chat(name, group=group)
     if not ok:
         restore_fg(prev)
         return {'ok': False, 'msg': msg}
@@ -948,7 +966,7 @@ def send(name, text, dry=False):
         restore_fg(prev)
         return {'ok': False, 'msg': '输入框位置被别的窗口挡住了，没有点、没有粘贴'}
     time.sleep(0.15)
-    why = recheck(h, name, '粘贴前复核')
+    why = recheck(h, name, '粘贴前复核', group)
     if why:
         restore_fg(prev)
         return {'ok': False, 'msg': why + '（没有粘贴、没有发送）'}
@@ -959,7 +977,7 @@ def send(name, text, dry=False):
         abort_input(h)          # 草稿模式：把输入框清空，不发送
         restore_fg(prev)
         return {'ok': True, 'dry': True, 'msg': '已在「%s」的输入框里试填（未发送，已清空）' % msg}
-    why = recheck(h, name, '发送前复核')
+    why = recheck(h, name, '发送前复核', group)
     if why:
         cleared = abort_input(h)
         L.capture(h).save(os.path.join(HERE, 'last_send.png'))
@@ -1372,7 +1390,7 @@ def main():
     elif cmd == 'loop':
         loop(float(sys.argv[2]) if len(sys.argv) > 2 else 4.0)
     elif cmd == 'send':
-        print(json.dumps(send(b(sys.argv[2]), b(sys.argv[3]), dry='--dry' in sys.argv), ensure_ascii=False))
+        print(json.dumps(send(b(sys.argv[2]), b(sys.argv[3]), dry='--dry' in sys.argv, group='--group-ok' in sys.argv), ensure_ascii=False))
     elif cmd == 'read':
         print(json.dumps(read_chat(b(sys.argv[2])), ensure_ascii=False))
     elif cmd == 'addfriend':
