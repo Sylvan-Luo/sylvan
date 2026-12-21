@@ -142,6 +142,8 @@ def _close_clip():
 
 
 def save_clip():
+    """记下老板剪贴板里原来的东西（文字、图片、HTML、复制的文件）。restore_clip 放回去；什么都没记到就清空，
+    保证我们放进去的名字/消息/文件不会留在剪贴板里（12-21）。"""
     global _SAVED
     if _SAVED is not None:
         return
@@ -150,7 +152,7 @@ def save_clip():
         return
     try:
         html = win32clipboard.RegisterClipboardFormat('HTML Format')
-        for f in (win32clipboard.CF_UNICODETEXT, win32clipboard.CF_DIB, html):
+        for f in (win32clipboard.CF_UNICODETEXT, win32clipboard.CF_DIB, html, win32con.CF_HDROP):
             try:
                 if win32clipboard.IsClipboardFormatAvailable(f):
                     _SAVED[f] = win32clipboard.GetClipboardData(f)
@@ -160,20 +162,29 @@ def save_clip():
         _close_clip()
 
 
+def hdrop_bytes(paths):
+    """CF_HDROP 的 DROPFILES 结构（Unicode 文件名列表）。"""
+    import struct
+    files = ''.join(str(p) + '\0' for p in paths) + '\0'
+    return struct.pack('<IiiII', 20, 0, 0, 0, 1) + files.encode('utf-16-le')
+
+
 def restore_clip():
     global _SAVED
     saved, _SAVED = _SAVED, None
-    if not saved:
-        return
+    if saved is None:
+        return                          # 这次没动过剪贴板
     for _ in range(5):
         if not _open_clip():
             return                      # 实在打不开就算了，不影响主流程
         try:
-            win32clipboard.EmptyClipboard()
+            win32clipboard.EmptyClipboard()     # 原来是空的/没记到：清空就是还原
             for f, v in saved.items():
                 try:
                     if f == win32clipboard.CF_UNICODETEXT:
                         win32clipboard.SetClipboardText(v, f)      # 同上：纯数字文字不能走 SetClipboardData
+                    elif f == win32con.CF_HDROP:
+                        win32clipboard.SetClipboardData(f, hdrop_bytes(v))
                     else:
                         win32clipboard.SetClipboardData(f, v)
                 except Exception:
@@ -232,6 +243,37 @@ def click(x, y):
     user32.SetCursorPos(int(x), int(y)); time.sleep(0.05)
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0); time.sleep(0.04)
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+
+
+def same_proc(a, b):
+    try:
+        return win32process.GetWindowThreadProcessId(a)[1] == win32process.GetWindowThreadProcessId(b)[1]
+    except Exception:
+        return False
+
+
+def fg_is(h):
+    """前台窗口是不是 h（或和 h 同进程的窗口，例如微信的搜索弹窗）。"""
+    f = win32gui.GetForegroundWindow()
+    return bool(f) and (f == h or same_proc(f, h))
+
+
+def point_owner(x, y):
+    """屏幕点 (x, y) 处最上层的顶层窗口句柄（点下去会落在谁身上）。"""
+    try:
+        w = win32gui.WindowFromPoint((int(x), int(y)))
+        return user32.GetAncestor(w, 2) or w          # GA_ROOT
+    except Exception:
+        return 0
+
+
+def click_in(h, x, y):
+    """只有 (x, y) 确实落在和 h 同进程的窗口上才点；否则不点、返回 False（12-21：防止点到会话台等别的窗口）。"""
+    o = point_owner(x, y)
+    if not o or not same_proc(o, h):
+        return False
+    click(x, y)
+    return True
 
 
 def activate(h):

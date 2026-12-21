@@ -719,6 +719,50 @@ def popup_windows(h):
     return res
 
 
+FILEHELPER = '文件传输助手'
+
+
+def canon_name(name):
+    """filehelper / 文件传输助手 都按微信里显示的「文件传输助手」处理（12-21）。"""
+    n = (name or '').strip()
+    return FILEHELPER if n.lower() in ('filehelper', 'file transfer', FILEHELPER) else n
+
+
+def title_ok(title, name):
+    """聊天标题和要找的名字完全一致。文件传输助手只认一字不差（去空格后全等），不做任何 OCR 容错。"""
+    if name == FILEHELPER:
+        return re.sub(r'\s', '', title or '') == FILEHELPER
+    return same_name(title or '', name)
+
+
+# 测试钩子（只允许目标是文件传输助手）：--test-mismatch=pre_paste / pre_enter 让对应那次复核故意按一个不存在的名字核对，验证“对不上就不粘贴/不回车、清空”的分支
+TEST_MISMATCH = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--test-mismatch=')), '')
+TEST_STAGE = {'粘贴前复核': 'pre_paste', '发送前复核': 'pre_enter'}
+
+
+def recheck(h, name, why):
+    """粘贴前 / 按回车前再核一次：微信主窗口在前台、当前聊天标题完全一致、不是群。返回 None 表示通过，否则是原因。"""
+    if TEST_MISMATCH and name == FILEHELPER and TEST_STAGE.get(why) == TEST_MISMATCH:
+        name = '后勤测试不存在的名字ZZ'
+    f = win32gui.GetForegroundWindow()
+    if f != h:
+        return '%s：前台已经不是微信主窗口（是「%s」），已停止' % (why, win32gui.GetWindowText(f)[:30])
+    title, _, _ = chat_header(h)
+    if re.search(r'[\(（]\d+[\)）]$', title):
+        return '%s：当前聊天是群聊「%s」，已停止' % (why, title)
+    if not title_ok(title, name):
+        return '%s：当前聊天标题是「%s」，和「%s」对不上，已停止' % (why, title, name)
+    return None
+
+
+def abort_input(h):
+    """放弃这次发送：微信确实在前台时才清空输入框（Ctrl+A、Delete），免得删到老板别的窗口里的字；剪贴板由 restore_fg 还原/清空。"""
+    if win32gui.GetForegroundWindow() == h:
+        L.key(win32con.VK_CONTROL, ord('A')); time.sleep(0.05); L.key(win32con.VK_DELETE)
+        return True
+    return False
+
+
 OK_SECTIONS = ('联系人', '功能', '最常使用', '好友')
 SECTION_WORDS = ('联系人', '群聊', '功能', '最常使用', '好友', '聊天记录', '收藏', '公众号', '服务号', '小程序', '视频号',
                  '搜索网络结果', '文章', '企业微信联系人', '朋友圈', '直播', '表情', '音乐', '百科', '问一问', '搜一搜')
@@ -759,6 +803,7 @@ def busy():
 def open_chat(name):
     """点会话列表上方的放大镜，搜 name，在“联系人/功能/最常使用”里找完全同名的一项点开。
     返回 (ok, 说明, 窗口句柄, 打开前的前台窗口)。"""
+    name = canon_name(name)
     h = L.find_main()
     if not h:
         return False, '没找到微信窗口', 0, 0
@@ -787,27 +832,47 @@ def open_chat(name):
         if lay.compact():
             return False, '微信窗口太窄（会话列表被收起了），自动拉宽没成功，请手动拉宽再发', h, prev
     s = lay.s
-    title, _, _ = chat_header(h)
     if not L.activate(h):
         return False, '没能把微信切到前台', h, prev
-    if not same_name(title, name):
+    time.sleep(0.3)
+    title, _, _ = chat_header(h)          # 切到前台、画面稳定后再读标题（12-21：刚挪回屏幕时读到的标题可能不准，白白多搜一次）
+    if not title_ok(title, name):
         l, t, r, b = win32gui.GetWindowRect(h)
         before = set(popup_windows(h))
-        L.click(l + lay.list_right - 62 * s, t + 55 * s)
+        if not L.click_in(h, l + lay.list_right - 62 * s, t + 55 * s):
+            return False, '搜索按钮的位置被别的窗口挡住了，没有点（防止点到别的程序）', h, prev
         pop = None
         for _ in range(15):
             time.sleep(0.15)
-            new = [x for x in popup_windows(h) if x not in before] or popup_windows(h)
+            new = [x for x in popup_windows(h) if x not in before]     # 只认这次新弹出来的搜索框（12-21：不再拿旧弹窗凑数）
             if new:
                 pop = new[0]; break
         if not pop:
             return False, '点了搜索按钮，但没看到搜索框弹出来', h, prev
-        L.set_clip(name); L.key(win32con.VK_CONTROL, ord('V'))
-        time.sleep(1.4)
-        pimg = L.capture(pop)
-        pl, pt, pr, pb = win32gui.GetWindowRect(pop)
-        res = L.ocr(pimg)
-        res.sort(key=lambda q: q[1])
+        if not L.fg_is(h):
+            return False, '搜索框弹出后前台不是微信，没有粘贴', h, prev
+        L.set_clip(name)
+        for attempt in range(2):
+            if attempt:      # 第一次没粘进去（弹窗里还是“最近在搜”）：再点一下搜索框，全选后重粘（12-21）
+                if not L.fg_is(h) or not L.click_in(h, l + lay.list_right - 62 * s, t + 55 * s):
+                    L.key(win32con.VK_ESCAPE)
+                    return False, '重试粘贴搜索词时前台不是微信 / 搜索框被挡住，已停止', h, prev
+                time.sleep(0.4)
+                if not win32gui.IsWindow(pop) or not win32gui.IsWindowVisible(pop):
+                    new = [x for x in popup_windows(h) if x not in before]
+                    if not new:
+                        return False, '重试时搜索框没弹出来，已停止', h, prev
+                    pop = new[0]
+                L.key(win32con.VK_CONTROL, ord('A'))
+            L.key(win32con.VK_CONTROL, ord('V'))
+            time.sleep(1.4)
+            pimg = L.capture(pop)
+            pl, pt, pr, pb = win32gui.GetWindowRect(pop)
+            res = L.ocr(pimg)
+            res.sort(key=lambda q: q[1])
+            if not any('最近在搜' in q[4] for q in res):
+                break
+            log('search paste not taken, attempt', attempt + 1)
         # 第一行是搜索框本身，核对一下确实输进去了
         # 新版微信的搜索弹窗有时不含输入框本身（第一行直接是“联系人”分区），这时跳过这项核对，
         # 后面仍要求“联系人”分区里有名字完全一致的一项
@@ -821,18 +886,20 @@ def open_chat(name):
             tt = txt.replace(' ', '')
             if tt in SECTION_WORDS or tt.startswith('搜索网络'):
                 sec = tt; continue
-            if sec in OK_SECTIONS and same_name(tt, name):
+            if sec in OK_SECTIONS and title_ok(tt, name):
                 target = (x + w / 2, y + hh / 2); break
         if not target:
             L.key(win32con.VK_ESCAPE)
             pimg.save(os.path.join(HERE, 'last_search.png'))
             return False, '搜索结果的“联系人”里没有名字完全一致的「%s」（截图 last_search.png；识别到：%s）' % (name, ' | '.join(q[4] for q in res)), h, prev
-        L.click(pl + target[0], pt + target[1])
+        if not L.click_in(h, pl + target[0], pt + target[1]):
+            L.key(win32con.VK_ESCAPE)
+            return False, '搜索结果的位置不在微信窗口上（被别的窗口挡住），没有点', h, prev
         time.sleep(1.0)
     title, img, lay = chat_header(h)
     if re.search(r'[\(（]\d+[\)）]$', title):
         return False, '打开的是群聊「%s」，拒绝' % title, h, prev
-    if not same_name(title, name):
+    if not title_ok(title, name):
         return False, '打开的聊天标题是「%s」，和「%s」对不上，已停止' % (title, name), h, prev
     kind, row = selected_kind(h)
     if kind == 'group':
@@ -864,27 +931,40 @@ def restore_fg(prev):
 
 def send(name, text, dry=False):
     conf = load_conf()
+    name = canon_name(name)
     if name in conf['groups']:
         return {'ok': False, 'msg': '「%s」在群聊名单里，不发' % name}
     ok, msg, h, prev = open_chat(name)
     if not ok:
         restore_fg(prev)
         return {'ok': False, 'msg': msg}
+    # 顺序（12-21）：打开聊天并核对标题 → 点输入框 → 再核一次 → 粘贴 → 回车前再核一次 → 回车。任何一步不对：不按回车，清空输入框和剪贴板
     s = L.dpi_scale(h)
     l, t, r, b = win32gui.GetWindowRect(h)
     img = L.capture(h); lay = Layout(img, s)
-    # 点一下输入框（聊天区底部），保证焦点在输入框
     ix = l + (lay.list_right + lay.W) / 2
     iy = t + lay.H - 90 * s
-    L.click(ix, iy); time.sleep(0.15)
+    if not L.click_in(h, ix, iy):
+        restore_fg(prev)
+        return {'ok': False, 'msg': '输入框位置被别的窗口挡住了，没有点、没有粘贴'}
+    time.sleep(0.15)
+    why = recheck(h, name, '粘贴前复核')
+    if why:
+        restore_fg(prev)
+        return {'ok': False, 'msg': why + '（没有粘贴、没有发送）'}
     L.set_clip(text)
     L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.35)
     if dry:
         img = L.capture(h); img.save(os.path.join(HERE, 'last_send.png'))
-        # 草稿模式：把输入框清空，不发送
-        L.key(win32con.VK_CONTROL, ord('A')); L.key(win32con.VK_DELETE)
+        abort_input(h)          # 草稿模式：把输入框清空，不发送
         restore_fg(prev)
         return {'ok': True, 'dry': True, 'msg': '已在「%s」的输入框里试填（未发送，已清空）' % msg}
+    why = recheck(h, name, '发送前复核')
+    if why:
+        cleared = abort_input(h)
+        L.capture(h).save(os.path.join(HERE, 'last_send.png'))
+        restore_fg(prev)
+        return {'ok': False, 'msg': why + '（没有按回车；输入框%s，剪贴板已还原）' % ('已清空' if cleared else '因微信不在前台没去清，请看一眼')}
     L.key(win32con.VK_RETURN); time.sleep(0.9)
     img = L.capture(h); img.save(os.path.join(HERE, 'last_send.png'))
     # 校验：聊天区（标题栏以下、输入框以上）右侧应出现刚发的内容

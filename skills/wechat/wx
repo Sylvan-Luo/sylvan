@@ -141,7 +141,7 @@ def addfriend_send(kw, msg, extra):
             'msg': 'pcctl 点了两次绿色“确定”（%s）申请框都没关，判定没发出去，已取消（看笔记本 add_7_click.png）——请别重试，告诉后勤' % how}
 
 
-def sendfile(name, path, dry=False):
+def sendfile(name, path, dry=False, extra=()):
     """给私聊好友发送一个文件。path 是 mini 上的本地文件，先推到笔记本再发（群聊会被 open_chat 拒绝）。"""
     ensure_code()
     if not os.path.exists(path):
@@ -153,7 +153,7 @@ def sendfile(name, path, dry=False):
         raise SystemExit('推送文件到笔记本失败：' + (err or out))
     remote_path = remote_dir + '\\' + os.path.basename(path)
     ps = ("$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; & '%s' -X utf8 wxfile.py %s %s %s"
-          % (PY, b64(name), b64(remote_path), '' if dry else '--send'))
+          % (PY, b64(name), b64(remote_path), ' '.join((['--send'] if not dry else []) + list(extra))))
     rc, out, err = wsh(ps, 120)
     line = [l for l in out.strip().splitlines() if l.strip().startswith('{')]
     if not line:
@@ -398,16 +398,22 @@ def main():
     elif c == 'send':
         if len(a) < 3:
             raise SystemExit('用法：wx send 名字 内容 [--dry]')
-        args = [x for x in a[1:] if x != '--dry']
+        args = [x for x in a[1:] if x != '--dry' and not x.startswith('--test-mismatch=')]
+        tm = [x for x in a if x.startswith('--test-mismatch=')]
+        if tm and args[0] not in ('文件传输助手', 'filehelper'):
+            raise SystemExit('--test-mismatch 只能对 文件传输助手 用')
         with fg_lock():
-            r = agent('send', b64(args[0]), b64(' '.join(args[1:]) if len(args) > 2 else args[1]), *(['--dry'] if '--dry' in a else []), timeout=90)
+            r = agent('send', b64(args[0]), b64(' '.join(args[1:]) if len(args) > 2 else args[1]), *(['--dry'] if '--dry' in a else []), *tm, timeout=90)
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'sendfile':
-        args = [x for x in a[1:] if x != '--dry']
+        args = [x for x in a[1:] if x != '--dry' and not x.startswith('--test-mismatch=')]
+        tm = [x for x in a if x.startswith('--test-mismatch=')]
         if len(args) < 2:
             raise SystemExit('用法：wx sendfile 名字 文件路径 [--dry]（文件是 mini 上的本地路径）')
+        if tm and args[0] not in ('文件传输助手', 'filehelper'):
+            raise SystemExit('--test-mismatch 只能对 文件传输助手 用')
         with fg_lock():
-            r = sendfile(args[0], os.path.expanduser(' '.join(args[1:])), dry='--dry' in a)
+            r = sendfile(args[0], os.path.expanduser(' '.join(args[1:])), dry='--dry' in a, extra=tm)
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'addfriend':
         args = [x for x in a[1:] if not x.startswith('--')]

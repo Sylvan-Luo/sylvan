@@ -315,6 +315,10 @@ def alert(d):
             m = (f"全公司已用 {d['used_pct']}%，硬线（已过天数×{hl['per_day']}%+{hl['buffer']}%）现在是 {hl['cap']}%，"
                  f"快到了。请各组先保老板交代的活和在岗监控，其余稍后再开。")
             out.append('【放慢】' + m); ntc.append('【放慢】' + m)
+        if hl.get('fixed') and d['used_pct'] < hl['cap'] - 2 and d['proj24h'] > hl['cap'] + 2 and d['rate3h'] * 3 >= 2 and d['hours_left'] > 6 and due('high', 3 * 3600):
+            m = (f"近 3 小时约 {d['rate3h']:.1f}%/小时，照近 24 小时的速度，重置前会用到约 {d['proj24h']:.0f}%，超过硬线 {hl['cap']}%。"
+                 f"可持续速度约 {(hl['cap'] - d['used_pct']) / max(1, d['hours_left']):.2f}%/小时；请错开大活，先保老板交代的和在岗监控。")
+            out.append('【放慢】' + m); ntc.append('【放慢】' + m)
         lowp = max(d['proj3h'], d['proj24h'])
         if d['hours_left'] > 12 and lowp < 80 and 12 <= time.gmtime(now + 8 * 3600).tm_hour < 22 and due('low', 12 * 3600):
             m = (f"照近 24 小时的速度，重置时全公司只用到约 {lowp:.0f}%，会浪费约 {95 - lowp:.0f}%。效率优先：有能出成果的活就放出来，"
