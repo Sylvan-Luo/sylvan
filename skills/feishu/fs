@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""fs — 读老板笔记本上飞书桌面版的会话和群消息（只读；UI Automation 读无障碍树，不动鼠标键盘、不抢前台、不碰剪贴板）。
+
+  fs tenants                         飞书里登录的组织（底部组织栏）
+  fs chats [N] [--tenant 组织]        会话列表前 N 个（默认 30）：名字、未读数、时间、预览
+  fs read 群名 [N] [--tenant 组织]     读这个会话最近 N 条消息（默认 20）：发送人、时间、正文、消息 id
+  加 --json 输出原始 JSON
+
+说明：
+- 群名要和会话列表里显示的一字不差；不在当前组织就加 --tenant（例：--tenant 北京模力方糖人工智能科技有限公司），读完自动切回原组织。
+- read 会在飞书里打开这个会话（等于老板点开看了：未读清零，对方可能看到“已读”），读完切回老板原来开着的会话。
+- 老板正在用飞书（飞书在前台、60 秒内有键鼠）时不切换会话/组织，直接报错，过一会儿再试。
+- 只读到飞书已加载的消息（通常是最近一屏多）；更早的要往上翻，暂不支持。
+- 不读飞书本地数据、不取 token/cookie、不调飞书接口。发送功能另做（要走前台规矩、先给老板看）。
+"""
+import sys, os, json, base64, hashlib, subprocess, shutil
+HOME = os.path.expanduser('~')
+TOOL = os.path.dirname(os.path.realpath(__file__))
+STATE = os.path.join(HOME, '.local', 'state', 'feishu')
+HOST = os.environ.get('FS_HOST', 'mac')
+WDIR = r'C:\Users\<WinUser>\AppData\Local\ClaudeFs'
+
+
+def tsx_bin():
+    for p in (os.path.join(HOME, 'claude-ui', 'shim', 'tsx'), shutil.which('tsx') or '', os.path.join(HOME, '.local', 'bin', 'tsx')):
+        if p and os.path.exists(p):
+            return p
+    return 'tsx'
+
+
+def tsx(*args, timeout=180):
+    r = subprocess.run([tsx_bin()] + list(args), capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout, r.stderr
+
+
+def b64(s):
+    return base64.b64encode(s.encode('utf-8')).decode()
+
+
+def ensure_code():
+    src = os.path.join(TOOL, 'win', 'fsagent.ps1')
+    h = hashlib.sha1(open(src, 'rb').read()).hexdigest()
+    mark = os.path.join(STATE, 'pushed.sha')
+    try:
+        if open(mark).read().strip() == h:
+            return
+    except Exception:
+        pass
+    rc, out, err = tsx('push', HOST, '-f', src, '-d', WDIR)
+    if rc != 0:
+        raise SystemExit('推送脚本到笔记本失败：' + (err or out))
+    os.makedirs(STATE, exist_ok=True)
+    open(mark, 'w').write(h)
+
+
+def agent(*args, timeout=150):
+    ensure_code()
+    ps = "& '%s\\fsagent.ps1' %s" % (WDIR, ' '.join("'%s'" % a for a in args))
+    rc, out, err = tsx('sh', HOST, '--timeout', str(timeout), ps, timeout=timeout + 30)
+    line = [l for l in out.strip().splitlines() if l.strip().startswith('{')]
+    if not line:
+        raise SystemExit('笔记本上执行失败：' + (err or out).strip()[-800:])
+    return json.loads(line[-1])
+
+
+def main():
+    a = sys.argv[1:]
+    js = '--json' in a
+    tenant = ''
+    if '--tenant' in a:
+        i = a.index('--tenant'); tenant = a[i + 1] if i + 1 < len(a) else ''; del a[i:i + 2]
+    a = [x for x in a if x != '--json']
+    if not a or a[0] in ('-h', '--help', 'help'):
+        print(__doc__); return
+    c = a[0]
+    if c == 'tenants':
+        r = agent('tenants')
+    elif c == 'chats':
+        r = agent('chats', a[1] if len(a) > 1 else '30', b64(tenant) if tenant else '')
+    elif c == 'read':
+        if len(a) < 2:
+            raise SystemExit('用法：fs read 群名 [N] [--tenant 组织]')
+        n = a[-1] if len(a) > 2 and a[-1].isdigit() else '20'
+        name = ' '.join(a[1:-1] if n == a[-1] and len(a) > 2 else a[1:])
+        r = agent('read', b64(name), n, b64(tenant) if tenant else '')
+    else:
+        raise SystemExit('不认识的命令：%s（fs help 看用法）' % c)
+    if js or not r.get('ok'):
+        print(json.dumps(r, ensure_ascii=False, indent=1)); sys.exit(0 if r.get('ok') else 1)
+    if c == 'tenants':
+        print('组织：' + '、'.join(r['tenants']))
+    elif c == 'chats':
+        for x in r['chats']:
+            print('%s%s  %s  %s%s' % (x['name'], ('[' + ','.join(x['tags']) + ']') if x['tags'] else '', x.get('time') or '',
+                                       ('(%s未读) ' % x['unread']) if x.get('unread') else '', (x.get('preview') or '')[:60]))
+        if r.get('restored_tenant'): print('（已切回原组织：%s）' % r['restored_tenant'])
+    else:
+        print('【%s】共读到 %d 条，显示最近 %d 条' % (r['chat'], r['count'], len(r['messages'])))
+        for m in r['messages']:
+            print('%s %s：%s' % (m.get('time') or '', m.get('sender') or '?', m.get('text') or ''))
+        for k, v in (('restored', '已切回老板原来开着的会话'), ('restored_tenant', '已切回原组织')):
+            if r.get(k): print('（%s：%s）' % (v, r[k]))
+
+
+if __name__ == '__main__':
+    main()
