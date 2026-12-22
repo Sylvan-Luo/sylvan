@@ -477,8 +477,23 @@ def main():
             raise SystemExit('用法：wx sendfile 名字 文件路径 [--dry]（文件是 mini 上的本地路径）')
         if tm and args[0] not in ('文件传输助手', 'filehelper'):
             raise SystemExit('--test-mismatch 只能对 文件传输助手 用')
+        path = os.path.expanduser(' '.join(args[1:]))
+        gx = []
+        if args[0] in group_allow():        # 白名单群（12-22，工单 7d5b03ff）：先用微信数据库确认它确实是群
+            ok, why = confirm_group(args[0])
+            if not ok:
+                print(json.dumps({'ok': False, 'msg': why}, ensure_ascii=False, indent=1)); sys.exit(1)
+            gx = ['--group-ok']
+        t0 = time.time()
         with fg_lock():
-            r = sendfile(args[0], os.path.expanduser(' '.join(args[1:])), dry='--dry' in a, extra=tm)
+            r = sendfile(args[0], path, dry='--dry' in a, extra=tm + gx)
+        if gx and r.get('ok') and r.get('sent'):
+            v = verify_group_sent(args[0], '[文件：%s]' % os.path.basename(path), t0)
+            r['wxr_check'] = v
+            if not v['in_group'] or v['others']:
+                r['msg'] += '；wxr 核对异常：' + ('群里没查到这个文件' if not v['in_group'] else '') + (('，其他聊天也多了我发的消息：' + '、'.join(v['others'])) if v['others'] else '') + '——请马上告诉后勤，先别重发'
+            else:
+                r['msg'] += '；wxr 已核对：群里有这个文件，其他聊天没有多消息'
         print(json.dumps(r, ensure_ascii=False, indent=1))
     elif c == 'addfriend':
         args = [x for x in a[1:] if not x.startswith('--')]

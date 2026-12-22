@@ -35,10 +35,11 @@ def main():
     name = base64.b64decode(sys.argv[1]).decode('utf-8')
     path = base64.b64decode(sys.argv[2]).decode('utf-8')
     do_send = '--send' in sys.argv
+    group = '--group-ok' in sys.argv      # 白名单群（12-22）：由 mini 上的 wx 在名字属于 group-allow.txt 且数据库确认是群时传入
     if not os.path.isfile(path):
         print(json.dumps({'ok': False, 'msg': '文件不存在: ' + path}, ensure_ascii=False)); return
     name = A.canon_name(name)
-    ok, msg, h, prev = A.open_chat(name)
+    ok, msg, h, prev = A.open_chat(name, group=group)
     if not ok:
         A.restore_fg(prev)
         print(json.dumps({'ok': False, 'msg': msg}, ensure_ascii=False)); return
@@ -53,7 +54,7 @@ def main():
         if not L.click_in(h, ix, iy):
             print(json.dumps({'ok': False, 'msg': '输入框位置被别的窗口挡住了，没有点、没有粘贴'}, ensure_ascii=False)); return
         time.sleep(0.25)
-        why = A.recheck(h, name, '粘贴前复核')
+        why = A.recheck(h, name, '粘贴前复核', group)
         if why:
             print(json.dumps({'ok': False, 'msg': why + '（没有粘贴、没有发送）'}, ensure_ascii=False)); return
         L.key(win32con.VK_CONTROL, ord('A')); time.sleep(0.1)   # 清空输入框（含之前可能残留的附件）
@@ -66,7 +67,7 @@ def main():
             print(json.dumps({'ok': True, 'staged': True, 'to': msg,
                               'msg': '已在「%s」试粘贴文件并清空（未发送）: %s' % (msg, os.path.basename(path))}, ensure_ascii=False))
             return
-        why = A.recheck(h, name, '发送前复核')
+        why = A.recheck(h, name, '发送前复核', group)
         if why:
             cleared = A.abort_input(h)
             print(json.dumps({'ok': False, 'sent': False, 'msg': why + '（没有按回车；输入框%s，剪贴板已还原）' % ('已清空' if cleared else '因微信不在前台没去清，请看一眼')}, ensure_ascii=False))
