@@ -898,14 +898,14 @@ def open_chat(name, group=False):
             if tt in SECTION_WORDS or tt.startswith('搜索网络'):
                 sec = tt; continue
             if group:
-                if sec == '群聊' and re.sub(r'\s', '', tt) == re.sub(r'\s', '', name):   # 白名单群：只认“群聊”分区里一字不差的
+                if sec in ('群聊', '最常使用') and re.sub(r'\s', '', tt) == re.sub(r'\s', '', name):   # 白名单群：只认“群聊/最常使用”分区里一字不差的（常用的群会出现在“最常使用”，12-22）；打开后还要求标题带人数
                     target = (x + w / 2, y + hh / 2); break
             elif sec in OK_SECTIONS and title_ok(tt, name):
                 target = (x + w / 2, y + hh / 2); break
         if not target:
             L.key(win32con.VK_ESCAPE)
             pimg.save(os.path.join(HERE, 'last_search.png'))
-            return False, '搜索结果的“联系人”里没有名字完全一致的「%s」（截图 last_search.png；识别到：%s）' % (name, ' | '.join(q[4] for q in res)), h, prev
+            return False, '搜索结果的“%s”里没有名字完全一致的「%s」（截图 last_search.png；识别到：%s）' % ('群聊/最常使用' if group else '联系人/功能/最常使用', name, ' | '.join(q[4] for q in res)), h, prev
         if not L.click_in(h, pl + target[0], pt + target[1]):
             L.key(win32con.VK_ESCAPE)
             return False, '搜索结果的位置不在微信窗口上（被别的窗口挡住），没有点', h, prev
