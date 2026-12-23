@@ -110,7 +110,7 @@ class Player:
 # ---------------- 声纹（全部在笔记本本地：模型、计算、登记的声纹都不出这台电脑） ----------------
 VP_FILE = os.environ.get("VOICEMATE_VP") or os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "callcue", "voiceprints.json")
 SPK_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "campplus_zh.onnx")
-OWNER, HI, LO = "老板", 0.70, 0.55        # ≥0.70 认定是此人；0.55–0.70 认不准（只对老板）；以下当陌生人（合成语音实测，见 README）
+OWNER, HI, LO = "老板", 0.60, 0.55        # ≥0.60 认定是此人（老板 12-23 指示，原 0.70）；0.55–0.60 认不准（只对老板）；以下当陌生人
 ENROLL_TEXT = ["今天是十二月二十三号，我在用语音助理小安。", "请帮我看一下总控台有没有要我拍板的请示。",
                "把桌面上课程作业文件夹里的报告打开给我看看。", "量化组和期末组最近的进展，用两三句话说给我听。",
                "这段话只用来登记我的声纹，只存在这台笔记本上。", "一二三四五六七八九十，春夏秋冬，东南西北。"]
