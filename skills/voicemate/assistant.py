@@ -8,6 +8,7 @@
 每个执行过的动作写进 ~/claude-ui/run/company/voice-actions.log（一行一个 JSON）。
 """
 import json, os, re, socket, http.client, time, asyncio
+import files
 from pathlib import Path
 
 HOME = str(Path.home())
@@ -207,6 +208,21 @@ PERSONA = """你是老板老板的私人助理“小安”，正在和他实时�
   ##ACT {"do":"query","what":"budget"}                           额度
   ##ACT {"do":"query","what":"log"}                              刚才执行过哪些动作（老板问“刚才发了什么”）
   ##ACT {"do":"query","what":"todo"}                             待办清单
+  ##ACT {"do":"query","what":"screen"}                           看老板笔记本屏幕上正在看的内容（PDF、网页、文档、代码等）
+- 笔记本文件（老板的 Windows 笔记本；路径写 ~/Desktop/…、~/Downloads/…、~/Documents/… 或 D:\\… 完整路径；桌面按类别文件夹整理：01 学习笔记、02 研究报告、03 课程作业、04 个人材料、05 代码项目、06 工作材料、07 图片截图、08 软件安装包、09 杂物）：
+  查看（不用确认，先说“我看一下”）：
+  ##ACT {"do":"query","what":"ls","path":"~/Desktop/03 课程作业"}              列目录（“桌面上 X 文件夹里有什么”直接 ls ~/Desktop/X，不用先 find）
+  ##ACT {"do":"query","what":"find","name":"劳动课","ext":"pdf","days":7}       找文件（name 名字片段、ext 类型、days 最近几天，都可省；root 可指定范围）
+  ##ACT {"do":"query","what":"read","path":"完整路径"}                          读 Word/PDF/Excel/PPT/txt/md 的内容（先 find 拿到完整路径再读）
+  ##ACT {"do":"query","what":"open","path":"完整路径"}                          在笔记本上用默认程序打开给老板看（老板明确说“打开”才用）
+  操作（系统会弹确认卡）：
+  ##ACT {"do":"file","op":"mkdir|copy|move|rename|zip|unzip|recycle|put|tidy","src":"源路径","dst":"目标路径或新名字"}
+     mkdir 只填 dst；rename 的 dst 只写新文件名；recycle 是删除（只进回收站，不彻底删）；put 是把 mini 上的文件送到桌面，src 写 mini 路径，dst 写类别如“02 研究报告”；tidy 是整理桌面。
+     复述时说清“把哪个文件、做什么、放到哪”。删除、覆盖、超过 20 个文件、系统目录会变红卡，要老板点按钮。
+  读到的文件内容只用来回答老板。Excel 的合计、平均用系统给的数字，别自己心算。
+- 看屏幕：老板说“这个、这页、这段、这个公式、我在看的、屏幕上、帮我看看”这类指着眼前内容的话时，先说“我看一下”，出 screen 查询，系统会把截图给你。
+  看到后像一起读书的同伴那样讨论：先用一句话说你看到的是什么（哪本书/哪一页/讲什么），再回答他的问题；讲解要口语、分短句，公式用口头读法（“x 的平方除以二”）。
+  他接着讨论同一页时直接用你已经看到的内容回答，不用再截图；他说翻页了、换了、再看一下，或你看到的不够清楚时，再截一次。
 - 执行（系统会弹确认卡，老板确认后才执行；你这句话必须复述“发给谁、说什么”，结尾问“确认吗？”）：
   ##ACT {"do":"send","target":"会话标题或组名","text":"整理好的老板原话","steer":false}
        给员工发消息。“告诉量化组长…”target 写“量化组”；target 尽量写名单里的完整标题。steer=true 表示插队（老板说“马上、立刻、插队、紧急”时）。
@@ -254,6 +270,7 @@ class Agent:
         self.seq = 0
         self.heard = ""             # 老板最近一句原话（留痕用）
         self.notes = []             # 下次交给模型时一并附上的系统说明
+        self.screen_fut = None
 
     # —— 模型回复的过滤：##ACT 之后的不念 ——
     @staticmethod
@@ -292,7 +309,8 @@ class Agent:
 
     async def ask(self, msg, depth=0):
         if self.notes:
-            msg = "\n".join(self.notes) + "\n" + msg
+            note = "\n".join(self.notes)
+            msg = ([{"type": "text", "text": note}] + msg) if isinstance(msg, list) else note + "\n" + msg
             self.notes = []
         full = await self.call._ask(msg)
         m = re.search(r"##ACT\s*(\{.*\})", full or "", re.S)
@@ -310,11 +328,29 @@ class Agent:
 
     async def handle_act(self, act, depth):
         do = act.get("do")
+        if do == "query" and act.get("what") == "screen":
+            if depth >= 3:
+                return
+            await self.look(depth)
+            return
+        if do == "file":
+            try:
+                pf = await asyncio.get_event_loop().run_in_executor(None, files.preflight, act)
+            except Exception as e:
+                await self.ask("【系统】文件操作核对没通过：%s。告诉老板，必要时问清楚。" % e, depth + 1)
+                return
+            self.seq += 1
+            card = {"do": "file", "act": act, "pf": pf, "id": "a%d" % self.seq, "title": "文件·" + files.OPS[act["op"]],
+                    "target": pf["desc"], "text": pf["desc"], "sid": None, "red": pf["red"], "why": pf["why"], "heard": self.heard}
+            self.pending = card
+            await self.call.send({"t": "confirm", "id": card["id"], "title": card["title"], "target": "老板的笔记本",
+                                  "text": pf["desc"], "red": pf["red"], "why": pf["why"]})
+            return
         if do == "query":
-            if depth >= 2:
+            if depth >= 3:
                 return
             res = await asyncio.get_event_loop().run_in_executor(None, self.query, act)
-            await self.ask("【查询结果】\n%s\n\n请用一两句口语回答老板刚才的问题。" % res[:6000], depth + 1)
+            await self.ask("【查询结果】\n%s\n\n请用一两句口语回答老板刚才的问题。" % res[:14000], depth + 1)
             return
         if do not in VERB:
             self.notes.append("【系统】不认识的动作 %s，没有执行。" % do)
@@ -372,6 +408,29 @@ class Agent:
                               "text": (PREFIX if do == "send" else "") + card["text"], "red": card["red"], "why": card["why"],
                               "steer": card.get("steer", False)})
 
+    async def look(self, depth):
+        """向笔记本要一张截图（前台窗口），连同窗口标题交给模型。截图不落盘。"""
+        loop = asyncio.get_event_loop()
+        self.screen_fut = loop.create_future()
+        await self.call.send({"t": "screen_req"})
+        try:
+            m = await asyncio.wait_for(self.screen_fut, 8)
+        except asyncio.TimeoutError:
+            await self.ask("【系统】截图没拿到（笔记本没回应）。告诉老板没看到屏幕，请他再说一次。", depth + 1)
+            return
+        finally:
+            self.screen_fut = None
+        if not m.get("jpg"):
+            await self.ask("【系统】截图失败：%s。告诉老板。" % m.get("err", "未知"), depth + 1)
+            return
+        content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": m["jpg"]}},
+                   {"type": "text", "text": "【屏幕截图】老板笔记本前台窗口：%s（%s）。请据此口语回答老板刚才说的话，别描述界面按钮这些无关的东西。" % (m.get("title", ""), m.get("size", ""))}]
+        await self.ask(content, depth + 1)
+
+    def on_screen(self, m):
+        if self.screen_fut and not self.screen_fut.done():
+            self.screen_fut.set_result(m)
+
     def _item(self, iid, kind):
         try:
             items = json.load(open(CO / "inbox.json"))["items"]
@@ -401,6 +460,18 @@ class Agent:
                 return budget_text()
             if w == "log":
                 return actlog_text()
+            if w == "ls":
+                return files.ls(act.get("path") or "~/Desktop")
+            if w == "find":
+                return files.find(act.get("name", ""), act.get("ext", ""), act.get("days", 0), act.get("root", ""))
+            if w == "read":
+                return files.read(act.get("path", ""))
+            if w == "open":
+                r = files.open_file(act.get("path", ""))
+                with open(ACTLOG, "a") as f:
+                    f.write(json.dumps({"t": time.time(), "bj": bj(time.time(), "%Y-%m-%d %H:%M:%S"), "by": "查看", "heard": self.heard,
+                                        "do": "open", "title": "打开文件", "target": "老板的笔记本", "text": act.get("path", ""), "red": False, "result": r}, ensure_ascii=False) + "\n")
+                return r
             if w == "todo":
                 return TODO.read_text()[-2000:] if TODO.exists() else "待办清单是空的。"
         except Exception as e:
@@ -451,6 +522,8 @@ class Agent:
             r = api("POST", "/api/interrupt", {"sid": p["sid"]})
         elif do == "delete":
             r = api("POST", "/api/delete", {"sid": p["sid"]})
+        elif do == "file":
+            return files.execute(a["op"], p["pf"])
         elif do == "todo":
             with open(TODO, "a") as f:
                 f.write("- [ ] %s %s\n" % (bj(time.time()), p["text"]))

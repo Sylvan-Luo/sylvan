@@ -32,5 +32,17 @@
 - 留痕：~/claude-ui/run/company/voice-actions.log（JSON 行：时间、谁确认、听到的原话、动作、目标、内容、结果），窗口「动作记录」可翻看。
 - 自测：直接连 ~/.callcue/brain.sock 发 `{"t":"start","mode":"assistant"}` + `{"t":"text","who":"me","text":…}`，对自己新开的测试会话发，测完删除；不要给真实员工发测试消息。
 
+## 看屏幕（12-23）
+- 模型出 `{"do":"query","what":"screen"}` → 大脑发 `screen_req` → 笔记本 grab_screen()：前台窗口（是小安自己时按 Z 序找下一个），
+  PrintWindow 取内容（被挡住也行，全黑时退回 ImageGrab），长边缩到 1600、JPEG q78（约 230KB，0.2 秒），不落盘 → 图片交给模型讨论。
+- 同一页接着聊不再截；翻页/换内容再截。自测：`python voicemate.py --shot`（存 %TEMP%\vm_shot.jpg，看完删）。
+
+## 笔记本文件（12-23，files.py）
+- 经 `tsx sh mac`（PowerShell，脚本从标准输入传，路径一律单引号转义；Resolve-VmPath 把 ~/Desktop、桌面、~/Downloads 等换成真实路径）。
+- 查看不确认：ls、find（桌面/下载/文档/D:\桌面大文件，深 6 层，最多 30 个）、read（tsx pull 到 mini 临时目录，fitz/docx/pandas 提取，Excel 给各数值列合计，读完删）、open（Start-Process，记进动作日志）。
+- 操作弹卡：mkdir/copy/move/rename/zip/unzip/recycle/put（desk put）/tidy（desk tidy）。执行前 preflight 解析真实路径、数文件、查覆盖。
+  红卡：recycle（只进回收站）、覆盖已有文件、超过 20 个文件、系统/程序目录（Windows、Program Files、ProgramData、AppData）、tidy。不做彻底删除；不做“发给别人”。
+- 实测：ls/find 约 2.3 秒，读 3 页 PDF 4.8 秒。
+
 ## 待做
 按住说话、日程/作业截止/微信邮件只读、音色和人设由老板挑、外放回声消除（现在建议戴耳机）。

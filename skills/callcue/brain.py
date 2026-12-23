@@ -366,6 +366,8 @@ class Brain:
                     self.asr.submit(None, lambda text, ms, c=call, r=req: loop.call_soon_threadsafe(c.request, *r))
                 elif t == "act" and call and getattr(call, "agent", None):      # 语音助理：确认卡上的按钮
                     loop.create_task(call.agent.on_click(m.get("id"), bool(m.get("ok"))))
+                elif t == "screen" and call and getattr(call, "agent", None):   # 语音助理：笔记本发回的截图
+                    call.agent.on_screen(m)
                 elif t == "actlog":
                     await send({"t": "actlog", "items": assistant.actlog_items(30) if assistant else []})
                 elif t == "again" and call:

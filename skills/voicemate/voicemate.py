@@ -107,6 +107,71 @@ class Player:
             except Exception as e:
                 logf("player", repr(e)); time.sleep(1)
 
+OWN_TITLES = ("语音助理 小安（voicemate）", "小安执行过的动作")
+
+def _target_window():
+    """老板正在看的窗口：前台窗口；前台是小安自己时，按 Z 序找下一个可见的普通窗口。"""
+    import ctypes
+    from ctypes import wintypes
+    u, dwm = ctypes.windll.user32, ctypes.windll.dwmapi
+    def title(h):
+        n = u.GetWindowTextLengthW(h); b = ctypes.create_unicode_buffer(n + 1); u.GetWindowTextW(h, b, n + 1); return b.value
+    def ok(h):
+        if not u.IsWindowVisible(h) or u.IsIconic(h): return False
+        t = title(h)
+        if not t or t in OWN_TITLES or t in ("Program Manager",): return False
+        cl = ctypes.c_int(0); dwm.DwmGetWindowAttribute(h, 14, ctypes.byref(cl), 4)
+        if cl.value: return False
+        r = wintypes.RECT(); u.GetWindowRect(h, ctypes.byref(r))
+        return (r.right - r.left) > 300 and (r.bottom - r.top) > 200
+    h = u.GetForegroundWindow()
+    if not ok(h):
+        h = u.GetTopWindow(None)
+        while h and not ok(h): h = u.GetWindow(h, 2)
+    if not h: return None, "", None
+    r = wintypes.RECT(); u.GetWindowRect(h, ctypes.byref(r))
+    return h, title(h), (r.left, r.top, r.right, r.bottom)
+
+def _printwindow(h, w, hgt):
+    """PrintWindow 直接取窗口内容（被小安窗口挡住也能取到）。失败返回 None。"""
+    import ctypes
+    from PIL import Image
+    u, g = ctypes.windll.user32, ctypes.windll.gdi32
+    hdc = u.GetWindowDC(h); mdc = g.CreateCompatibleDC(hdc); bmp = g.CreateCompatibleBitmap(hdc, w, hgt)
+    g.SelectObject(mdc, bmp)
+    try:
+        if not u.PrintWindow(h, mdc, 2): return None
+        class BIH(ctypes.Structure):
+            _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32), ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                        ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32), ("biSizeImage", ctypes.c_uint32),
+                        ("x", ctypes.c_int32), ("y", ctypes.c_int32), ("c", ctypes.c_uint32), ("i", ctypes.c_uint32)]
+        bi = BIH(ctypes.sizeof(BIH), w, -hgt, 1, 32, 0, 0, 0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(w * hgt * 4)
+        g.GetDIBits(mdc, bmp, 0, hgt, buf, ctypes.byref(bi), 0)
+        im = Image.frombuffer("RGBX", (w, hgt), buf, "raw", "BGRX", 0, 1).convert("RGB")
+        return None if im.getextrema()[0][1] < 8 else im       # 全黑 = 这个程序不支持 PrintWindow
+    finally:
+        g.DeleteObject(bmp); g.DeleteDC(mdc); u.ReleaseDC(h, hdc)
+
+def grab_screen(maxside=1600):
+    """截老板正在看的窗口，返回 (jpg_base64, 标题, 尺寸说明)。不落盘。"""
+    import base64, io
+    from PIL import ImageGrab
+    h, t, rc = _target_window()
+    im = None
+    if h:
+        w, hgt = rc[2] - rc[0], rc[3] - rc[1]
+        try: im = _printwindow(h, w, hgt)
+        except Exception as e: logf("printwindow", repr(e))
+        if im is None: im = ImageGrab.grab(bbox=rc, all_screens=True)
+    else:
+        im = ImageGrab.grab(all_screens=True); t = "整个屏幕"
+    size = "%dx%d" % im.size
+    if max(im.size) > maxside:
+        k = maxside / max(im.size); im = im.resize((int(im.size[0] * k), int(im.size[1] * k)))
+    b = io.BytesIO(); im.save(b, "JPEG", quality=78)
+    return base64.b64encode(b.getvalue()).decode(), t, size
+
 def norm(t):
     return re.sub(r"[\s，。！？、,.!?：:；;“”\"'…~—-]", "", t)
 
@@ -201,9 +266,20 @@ class Core:
             self.speak_end = time.time() + 2
             self.ui("reply_done", self.reply)
         elif t in ("confirm", "card_done"): self.ui(t, m)
+        elif t == "screen_req": threading.Thread(target=self._shot, daemon=True).start()
         elif t == "actlog": self.ui("actlog", m.get("items") or [])
         elif t == "status": self.ui("status", m["msg"])
         elif t == "err": self.ui("status", "出错：" + m["msg"])
+
+    def _shot(self):
+        t0 = time.time()
+        try:
+            jpg, title, size = grab_screen()
+            self.link.send({"t": "screen", "jpg": jpg, "title": title, "size": size})
+            logf("voicemate 截图", title[:40], size, "%dKB" % (len(jpg) * 3 // 4 // 1024), "%.2fs" % (time.time() - t0))
+            self.ui("status", "看了一眼：" + title[:30])
+        except Exception as e:
+            logf("voicemate 截图失败", repr(e)); self.link.send({"t": "screen", "err": repr(e)[:100]})
 
     def act(self, aid, ok):
         self.link.send({"t": "act", "id": aid, "ok": ok})
@@ -374,7 +450,14 @@ def filetest(path):
 if __name__ == "__main__":
     import numpy, soundcard        # noqa: 主线程先 import（COM）
     import warnings; warnings.filterwarnings("ignore")
-    if "--file" in sys.argv:
+    if "--shot" in sys.argv:          # 自测：截一张存到 %TEMP%\vm_shot.jpg
+        import base64
+        try: import ctypes; ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception: pass
+        t0 = time.time(); jpg, title, size = grab_screen()
+        open(os.path.join(os.environ["TEMP"], "vm_shot.jpg"), "wb").write(base64.b64decode(jpg))
+        print(title, size, "%dKB" % (len(jpg) * 3 // 4 // 1024), "%.2fs" % (time.time() - t0))
+    elif "--file" in sys.argv:
         filetest(sys.argv[sys.argv.index("--file") + 1])
     else:
         try:
