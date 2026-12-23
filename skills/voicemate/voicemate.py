@@ -143,7 +143,7 @@ class Speakers:
 
     def identify(self, a):
         import numpy as np
-        if not self.prints: return {"level": "unenrolled"}
+        if OWNER not in self.prints: return {"level": "unenrolled"}     # 老板没登记前所有人按老板处理（窗口挂红字提示）
         if self.ex is None or len(a) < 16000 * 0.6: return {"level": "stranger", "name": "没认出", "score": None}
         v = self.emb(a)
         best, sc = max(((n, float(v @ np.array(p["emb"]))) for n, p in self.prints.items()), key=lambda x: x[1])
@@ -411,6 +411,8 @@ class App:
         self.big = tk.Label(r, text="直接说话就行，比如“今天有什么要我拍板的？”", font=("Microsoft YaHei", 15, "bold"),
                             fg="#1a2b4c", bg="#eaf1fb", justify="left", anchor="nw", wraplength=int(520 * s), padx=10, pady=8)
         self.big.pack(fill="x", padx=8)
+        self.vp_warn = tk.Label(r, text="⚠ 尚未登记声纹，所有人按老板处理（点右上「登记声纹」登记老板本人）", fg="#c62828", bg="#fde7e7",
+                                font=("Microsoft YaHei", 10, "bold"), anchor="w", padx=8)
         self.card = tk.Frame(r, bg="#fff4d6", highlightthickness=2, highlightbackground="#e0a800")
         self.card_head = tk.Label(self.card, font=("Microsoft YaHei", 11, "bold"), bg="#fff4d6", fg="#7a4b00", anchor="w", justify="left", wraplength=int(520 * s))
         self.card_head.pack(fill="x", padx=8, pady=(6, 2))
@@ -450,6 +452,7 @@ class App:
             if self.listening: self.core.feed(frame)
         if not DRY: threading.Thread(target=capture, args=("me", sink, self.stop_cap), daemon=True).start()
         r.protocol("WM_DELETE_WINDOW", self.quit)
+        r.after(500, self.vp_check)
         r.after(40, self.poll)
 
     def toggle(self):
@@ -475,6 +478,12 @@ class App:
             os.makedirs(REC_DIR, exist_ok=True)
             with open(os.path.join(REC_DIR, time.strftime("%Y%m%d") + ".txt"), "a", encoding="utf-8") as f:
                 f.write(time.strftime("%H:%M:%S ") + head + text + "\n")
+
+    def vp_check(self):
+        """老板的声纹登记好以前，一直挂着红色提示。"""
+        if OWNER in self.core.spk.prints: self.vp_warn.pack_forget()
+        elif not self.vp_warn.winfo_ismapped(): self.vp_warn.pack(fill="x", padx=8, pady=(4, 0), after=self.big)
+        self.root.after(2000, self.vp_check)
 
     def send_text(self):
         t = self.entry.get("1.0", "end").strip()
