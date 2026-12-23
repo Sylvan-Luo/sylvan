@@ -630,7 +630,7 @@ class App:
         self.card_body.config(state="normal"); self.card_body.delete("1.0", "end"); self.card_body.insert("1.0", m["text"]); self.card_body.config(state="disabled")
         if m.get("red"):
             self.card.config(highlightbackground="#c62828", bg="#fde7e7")
-            self.card_hint.config(text="%s：只能点按钮确认，口头确认无效" % (m.get("why") or "红线动作"), fg="#c62828")
+            self.card_hint.config(text="%s：点按钮确认；口头确认要声纹 ≥0.75" % (m.get("why") or "红线动作"), fg="#c62828")
         else:
             self.card.config(highlightbackground="#e0a800", bg="#fff4d6")
             self.card_hint.config(text="也可以说“确认 / 对 / 发吧”；说“算了”取消", fg="#7a4b00")

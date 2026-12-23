@@ -285,9 +285,9 @@ PERSONA = """你是老板老板的私人助理“小安”，正在和他实时�
   ##ACT {"do":"interrupt","target":"会话标题"}                   中断某个会话正在做的事
   ##ACT {"do":"delete","target":"会话标题"}                      删除/开除会话（红线）
   ##ACT {"do":"todo","text":"待办内容"}                          记一条老板自己的待办
-- 红线：涉及钱（付款、转账、报价、下单、充值）、对外发消息（微信、邮件、各平台）、删除或开除会话、提交作业的动作，加 "red":true，复述完说“这个要你点一下屏幕上的确认按钮”，不要问“确认吗”。
+- 红线：涉及钱（付款、转账、报价、下单、充值）、对外发消息（微信、邮件、各平台）、删除或开除会话、提交作业的动作，加 "red":true，复述完说“这个是红线动作，请点屏幕上的确认按钮，或者直接说确认（要声纹认得很准才算）”。
 - 普通的给员工发消息、答复请示、记待办不是红线，不要加 red，复述完问“确认吗？”。
-- 中断会话、新开会话、插队（steer=true）的消息也只认点按钮：复述完同样说“要你点一下屏幕上的确认按钮”。
+- 中断会话、新开会话、插队（steer=true）的消息也按红线处理，复述方式同上。
 - 一句话里要发给多个人，先做第一个，确认执行后再提下一个。
 - 系统消息（【查询结果】【系统】开头）不是老板说的话，按内容回答老板即可。动作执行完系统会告诉你结果，你用一句话告诉老板（比如“发过去了”）。
 - 老板没明确要做事时不要擅自出执行动作；拿不准是谁就问。
@@ -369,6 +369,7 @@ def system_prompt():
 # ---------------- 动作 ----------------
 RED_RE = re.compile(r"付款|转账|打款|汇款|报价|下单|购买|订阅|充值|付钱|退款|发微信|微信上|回微信|发邮件|邮件|朋友圈|小红书|闲鱼|"
                     r"BOSS|猎聘|发给客户|对外|发帖|提交作业|交作业|把作业交|删除|删掉|开除")
+RED_VOICE = 0.75          # 红线/高风险动作口头确认需要的声纹相似度（老板 12-23）
 YES_RE = re.compile(r"^(确认|确定|对|对的|对呀|没错|是的|是|发吧|发|发出去|可以|好|好的|行|执行|嗯对|没问题|去吧|就这样|ok)+[。，！!.、 吧啊呀的]*$", re.I)
 NO_RE = re.compile(r"不对|算了|取消|不要|别发|不用|先别|等一下|等等|不是")
 VERB = {"send": "发消息", "answer": "答复请示", "feedback": "评价完成汇报", "new": "新开会话", "interrupt": "中断会话",
@@ -439,6 +440,7 @@ class Agent:
         lv, tag = self.who(spk)
         self.remember("u", tag + text)
         self.level = lv
+        self.score = (spk or {}).get("score") if lv == "boss" else None
         self.heard = text
         p = self.pending
         if p and lv not in self.OWNER_LEVELS and lv != "maybe":
@@ -451,7 +453,12 @@ class Agent:
                 return
             if YES_RE.match(short):
                 if p["red"]:
-                    await self.say("这个是%s，要你点一下屏幕上的确认按钮。" % (p.get("why") or "红线动作"))
+                    # 老板 12-23：红线和高风险动作，声纹 ≥0.75 才算“正式本人”，可以口头确认；0.75 以下（含打字、认不准）只认点按钮
+                    if lv == "boss" and isinstance(self.score, (int, float)) and self.score >= RED_VOICE:
+                        await self.execute(p, by="语音（声纹 %.2f）" % self.score)
+                    else:
+                        await self.say("这个是%s，要你点一下屏幕上的确认按钮%s。" % (p.get("why") or "红线动作",
+                                       "（刚才声纹 %.2f，不到 0.75）" % self.score if isinstance(self.score, (int, float)) else ""))
                 elif lv not in self.OWNER_LEVELS:
                     await self.say("我没认准是不是你本人，请再说一句“确认”，或者点一下屏幕上的按钮。")
                 else:
