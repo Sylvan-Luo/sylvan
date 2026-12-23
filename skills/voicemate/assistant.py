@@ -218,6 +218,7 @@ PERSONA = """你是老板老板的私人助理“小安”，正在和他实时�
   ##ACT {"do":"delete","target":"会话标题"}                      删除/开除会话（红线）
   ##ACT {"do":"todo","text":"待办内容"}                          记一条老板自己的待办
 - 红线：涉及钱（付款、转账、报价、下单、充值）、对外发消息（微信、邮件、各平台）、删除或开除会话、提交作业的动作，加 "red":true，复述完说“这个要你点一下屏幕上的确认按钮”，不要问“确认吗”。
+- 中断会话、新开会话、插队（steer=true）的消息也只认点按钮：复述完同样说“要你点一下屏幕上的确认按钮”。
 - 一句话里要发给多个人，先做第一个，确认执行后再提下一个。
 - 系统消息（【查询结果】【系统】开头）不是老板说的话，按内容回答老板即可。动作执行完系统会告诉你结果，你用一句话告诉老板（比如“发过去了”）。
 - 老板没明确要做事时不要擅自出执行动作；拿不准是谁就问。
@@ -280,7 +281,7 @@ class Agent:
                 return
             if YES_RE.match(short):
                 if p["red"]:
-                    await self.say("这个是红线动作，要你点一下屏幕上的确认按钮。")
+                    await self.say("这个是%s，要你点一下屏幕上的确认按钮。" % (p.get("why") or "红线动作"))
                 else:
                     await self.execute(p)
                 return
@@ -326,7 +327,7 @@ class Agent:
                        "“%s”对上了好几个：%s" % (act.get("target"), "、".join(t for _, t in hits)))
                 await self.ask("【系统】%s。请问老板是哪一个（只问，别出执行动作）。" % msg, depth + 1)
                 return
-            card["sid"], card["target"] = hits[0]
+            card["sid"], card["target"] = hits[0][0], "「%s」（编号 %s）" % (hits[0][1], hits[0][0][:8])
         if do == "send":
             card["text"] = (act.get("text") or "").strip()
             card["steer"] = bool(act.get("steer"))
@@ -358,14 +359,17 @@ class Agent:
         if do in ("send", "answer", "new", "todo", "feedback") and not card["text"]:
             await self.ask("【系统】动作内容是空的，请问老板要说什么。", depth + 1)
             return
-        card["red"] = bool(act.get("red")) or do == "delete" or bool(RED_RE.search(card["text"] + (act.get("text") or "")))
+        red = bool(act.get("red")) or do == "delete" or bool(RED_RE.search(card["text"] + (act.get("text") or "")))
+        strong = do in ("interrupt", "new") or bool(card.get("steer"))      # 组长 12-23：中断、新开、插队指令也只认点击
+        card["red"] = red or strong
+        card["why"] = "红线动作" if red else ("中断会话" if do == "interrupt" else "新开会话" if do == "new" else "插队指令") if strong else ""
         self.seq += 1
         card["id"] = "a%d" % self.seq
         card["title"] = VERB[do]
         card["heard"] = self.heard
         self.pending = card
         await self.call.send({"t": "confirm", "id": card["id"], "title": card["title"], "target": card["target"],
-                              "text": (PREFIX if do == "send" else "") + card["text"], "red": card["red"],
+                              "text": (PREFIX if do == "send" else "") + card["text"], "red": card["red"], "why": card["why"],
                               "steer": card.get("steer", False)})
 
     def _item(self, iid, kind):
@@ -428,7 +432,7 @@ class Agent:
             res, ok = "失败：%s" % e, False
         rec = {"t": time.time(), "bj": bj(time.time(), "%Y-%m-%d %H:%M:%S"), "by": by, "heard": p.get("heard", ""),
                "do": p["do"], "title": p["title"], "target": p["target"], "sid": p.get("sid"), "text": p["text"],
-               "red": p["red"], "result": res}
+               "red": p["red"], "why": p.get("why", ""), "result": res}
         with open(ACTLOG, "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         await self.call.send({"t": "card_done", "id": p["id"], "result": ("已执行" if ok else res)[:60]})

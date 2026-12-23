@@ -306,7 +306,7 @@ class App:
         self.card_body.config(state="normal"); self.card_body.delete("1.0", "end"); self.card_body.insert("1.0", m["text"]); self.card_body.config(state="disabled")
         if m.get("red"):
             self.card.config(highlightbackground="#c62828", bg="#fde7e7")
-            self.card_hint.config(text="红线动作：只能点按钮确认，语音确认无效", fg="#c62828")
+            self.card_hint.config(text="%s：只能点按钮确认，口头确认无效" % (m.get("why") or "红线动作"), fg="#c62828")
         else:
             self.card.config(highlightbackground="#e0a800", bg="#fff4d6")
             self.card_hint.config(text="也可以说“确认 / 对 / 发吧”；说“算了”取消", fg="#7a4b00")
@@ -340,7 +340,7 @@ class App:
         t = self.logtxt; t.config(state="normal"); t.delete("1.0", "end")
         for i in reversed(self.actlog):
             t.insert("end", "%s　%s　%s → %s（%s确认）\n  听到：%s\n  内容：%s\n  结果：%s\n\n" % (
-                i.get("bj", ""), "【红线】" if i.get("red") else "", i.get("title", ""), i.get("target", ""), i.get("by", ""),
+                i.get("bj", ""), "【%s】" % (i.get("why") or "红线") if i.get("red") else "", i.get("title", ""), i.get("target", ""), i.get("by", ""),
                 i.get("heard", ""), i.get("text", "").replace("\n", " ")[:300], i.get("result", "")))
         if not self.actlog: t.insert("end", "还没有执行过动作。")
         t.config(state="disabled")
