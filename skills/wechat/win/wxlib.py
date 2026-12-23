@@ -4,6 +4,7 @@ from ctypes import wintypes
 import numpy as np
 import win32gui, win32ui, win32con, win32clipboard, win32process, win32api
 from PIL import Image
+import wxacct
 
 user32 = ctypes.windll.user32
 try:
@@ -13,7 +14,11 @@ except Exception:
 
 
 def find_main():
-    """微信主窗口句柄（类名 Qt…QWindowIcon、标题 微信/Weixin）。找不到返回 0。"""
+    """微信主窗口句柄（类名 Qt…QWindowIcon、标题 微信/Weixin）。找不到返回 0。
+    双开（12-23）：只认当前指定的号（--acct，默认 1=主号）所在进程的窗口，绝不取“第一个微信窗口”。"""
+    want = wxacct.window_pid()
+    if not want:
+        return 0
     res = []
     def cb(h, _):
         try:
@@ -21,7 +26,8 @@ def find_main():
             if win32gui.GetWindowText(h) in ('微信', 'Weixin', 'WeChat') and c.startswith(('Qt', 'mmui')) \
                     and 'ToolSaveBits' not in c and 'Tray' not in c:
                 _, pid = win32process.GetWindowThreadProcessId(h)
-                res.append(h)
+                if pid == want:
+                    res.append(h)
         except Exception:
             pass
         return True

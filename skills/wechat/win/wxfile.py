@@ -61,7 +61,7 @@ def main():
         L.key(win32con.VK_DELETE); time.sleep(0.15)
         set_clipboard_files([path])
         L.key(win32con.VK_CONTROL, ord('V')); time.sleep(2.2)   # 等附件卡片出现
-        L.capture(h).save(os.path.join(HERE, 'last_file.png'))
+        L.capture(h).save(os.path.join(HERE, 'last_file%s.png' % A.SFX))
         if not do_send:
             A.abort_input(h)
             print(json.dumps({'ok': True, 'staged': True, 'to': msg,
@@ -73,7 +73,7 @@ def main():
             print(json.dumps({'ok': False, 'sent': False, 'msg': why + '（没有按回车；输入框%s，剪贴板已还原）' % ('已清空' if cleared else '因微信不在前台没去清，请看一眼')}, ensure_ascii=False))
             return
         L.key(win32con.VK_RETURN); time.sleep(1.4)
-        L.capture(h).save(os.path.join(HERE, 'last_file.png'))
+        L.capture(h).save(os.path.join(HERE, 'last_file%s.png' % A.SFX))
         print(json.dumps({'ok': True, 'sent': True, 'to': msg,
                           'msg': '已发送文件给「%s」: %s' % (msg, os.path.basename(path))}, ensure_ascii=False))
     except Exception as e:

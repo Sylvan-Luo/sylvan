@@ -29,6 +29,7 @@ HOST = os.environ.get('WX_HOST', 'mac')
 WDIR = r'C:\Users\<WinUser>\AppData\Local\ClaudeWx'
 PY = r'C:\Users\<WinUser>\AppData\Local\Programs\Python\Python310\python.exe'
 STATE = os.path.join(HOME, '.local', 'state', 'wechat')
+ACCT = '1'          # 哪个微信号：--acct N（1=主号，默认；2=副号）
 PUSHMARK = os.path.join(STATE, 'wxread_pushed.sha')
 
 
@@ -46,7 +47,7 @@ def tsx(*args, timeout=120):
 
 def ensure_code():
     import hashlib
-    files = [os.path.join(TOOL, 'win', f) for f in ('wxread.py', 'wxcrypt.py')]
+    files = [os.path.join(TOOL, 'win', f) for f in ('wxread.py', 'wxcrypt.py')] + [os.path.join(TOOL, '..', 'wechat', 'win', 'wxacct.py')]
     h = hashlib.sha1(b''.join(open(f, 'rb').read() for f in files)).hexdigest()
     try:
         if open(PUSHMARK).read().strip() == h:
@@ -64,7 +65,7 @@ def ensure_code():
 def run(*args, timeout=180):
     ensure_code()
     ps = ("$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; chcp 65001 >$null; "
-          "& '%s' -X utf8 wxread.py %s" % (PY, ' '.join(args)))
+          "& '%s' -X utf8 wxread.py %s" % (PY, ' '.join(args + (('--acct', ACCT) if ACCT != '1' else ()))))
     rc, out, err = tsx('sh', HOST, '--timeout', str(timeout), '--cwd', WDIR, ps, timeout=timeout + 40)
     lines = [l for l in out.strip().splitlines() if l.strip().startswith('{')]
     if not lines:
@@ -92,7 +93,15 @@ KIND = {'group': '群', 'official': '公众号', 'private': ''}
 
 
 def main():
+    global ACCT
     a = sys.argv[1:]
+    for i, x in enumerate(a):
+        if x == '--acct' or x.startswith('--acct='):
+            ACCT = x.split('=', 1)[1] if '=' in x else (a[i + 1] if i + 1 < len(a) else '')
+            del a[i:i + (1 if '=' in x else 2)]
+            break
+    if ACCT not in ('1', '2'):
+        raise SystemExit('--acct 只能是 1（主号）或 2（副号）')
     if not a or a[0] in ('-h', '--help', 'help'):
         print(__doc__); return
     c = a[0]

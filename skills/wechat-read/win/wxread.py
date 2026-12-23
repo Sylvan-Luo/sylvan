@@ -16,7 +16,7 @@ from ctypes import wintypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import wxcrypt
+import wxcrypt, wxacct
 
 LOCAL = os.environ.get('LOCALAPPDATA', os.path.expanduser('~'))
 STORE = os.path.join(LOCAL, 'ClaudeWx')
@@ -25,55 +25,10 @@ os.makedirs(STORE, exist_ok=True)
 
 # ---------------- 找到当前账号的数据目录 ----------------
 
-def data_roots():
-    """返回所有候选的 xwechat_files 目录。"""
-    cands = []
-    ini = glob.glob(os.path.join(os.environ.get('APPDATA', ''), 'Tencent', 'xwechat', 'config', '*.ini'))
-    for f in ini:
-        try:
-            v = open(f, encoding='utf-8', errors='ignore').read().strip().strip('\x00').strip()
-            if v:
-                cands.append(os.path.join(v, 'xwechat_files'))
-        except Exception:
-            pass
-    docs = os.path.join(os.environ.get('USERPROFILE', os.path.expanduser('~')), 'Documents', 'xwechat_files')
-    cands.append(docs)
-    # 华为网盘等把 Documents 映射走了
-    for drv in ('C:', 'D:', 'E:', 'F:'):
-        cands.append(drv + r'\Tencent\WeChat\xwechat_files')
-    seen = []
-    for c in cands:
-        c = os.path.normpath(c)
-        if c not in seen and os.path.isdir(c):
-            seen.append(c)
-    return seen
-
-
-def account_dirs():
-    """所有 wxid_* 账号目录，含其 db_storage，按消息库最近修改时间排序（最新=当前账号）。"""
-    out = []
-    for root in data_roots():
-        for d in glob.glob(os.path.join(root, 'wxid_*')):
-            dbroot = os.path.join(d, 'db_storage')
-            msg = os.path.join(dbroot, 'message', 'message_0.db')
-            if os.path.isfile(msg):
-                mt = 0
-                for p in glob.glob(os.path.join(dbroot, 'message', 'message_*.db*')):
-                    try:
-                        mt = max(mt, os.path.getmtime(p))
-                    except OSError:
-                        pass
-                out.append((mt, d, dbroot))
-    out.sort(reverse=True)
-    return out
-
-
 def active_account():
-    accs = account_dirs()
-    if not accs:
-        raise SystemExit(json.dumps({'ok': False, 'msg': '没找到微信数据目录（xwechat_files）'}, ensure_ascii=False))
-    mt, d, dbroot = accs[0]
-    return d, dbroot
+    """当前指定的号（--acct，默认 1=主号）的数据目录。12-23 以前是“最近有新消息的目录”，双开后会读错号。"""
+    d = wxacct.account_dir()
+    return d, os.path.join(d, 'db_storage')
 
 
 # ---------------- 从进程内存取数据库密钥（Config.Cipher） ----------------
@@ -99,22 +54,15 @@ _READABLE = {0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80}
 
 
 def _main_pid():
-    """内存占用最大的 Weixin.exe（主进程）。"""
-    import subprocess
-    ps = ("Get-Process Weixin -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | "
-          "Select-Object -First 1 -ExpandProperty Id")
-    try:
-        out = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, text=True, timeout=30)
-        return int(out.stdout.strip())
-    except Exception:
-        return 0
+    """当前指定的号登录在哪个微信主进程（12-23 以前取内存最大的 Weixin.exe）。"""
+    return wxacct.acct_pid(fresh=True)
 
 
 def _scan_keys(dbroot):
     """扫主进程内存，返回 {相对路径: enc_key_hex}，只收通过 HMAC 校验的。"""
     pid = _main_pid()
     if not pid:
-        return {}, '微信没在运行（找不到 Weixin.exe）'
+        return {}, '%s 号微信没在运行或没登录' % wxacct.ACCT
     h = _k32.OpenProcess(0x0410, False, pid)
     if not h:
         return {}, '打不开微信进程内存（错误 %d）' % ctypes.get_last_error()
@@ -532,17 +480,17 @@ def cmd_read(db, query, n, include_all):
         return {'ok': True, 'name': disp, 'username': un, 'is_group': is_group, 'messages': [],
                 'msg': '还没有和「%s」的本地聊天记录' % disp}
     n2i = {row[0]: s(row[1]) for row in con.execute('select rowid,user_name from Name2Id')}
-    # 识别账号本人：Name2Id 里 is_session=0 的那个；取不到就用账号目录名兜底
-    me = None
-    try:
-        for row in con.execute('select user_name from Name2Id where is_session=0 limit 1'):
-            me = s(row[0])
-    except Exception:
-        pass
-    if not me:
-        acc = os.path.basename(os.path.dirname(db.dbroot))  # wxid_xxx_yyyy
-        m = re.match(r'(wxid_[0-9a-zA-Z]+)_[0-9a-f]+$', acc)
-        me = m.group(1) if m else acc
+    # 识别账号本人：数据目录名 wxid_xxx_yyyy 里的 wxid_xxx，要求它确实出现在 Name2Id 里；
+    # 对不上才退回老办法（is_session=0 的第一个）。12-23 前只用老办法，副号上会认错人，把自己发的标成对方
+    acc = os.path.basename(os.path.dirname(db.dbroot))
+    m = re.match(r'(wxid_[0-9a-zA-Z]+)_[0-9a-f]+$', acc)
+    me = m.group(1) if m else acc
+    if me not in n2i.values():
+        try:
+            for row in con.execute('select user_name from Name2Id where is_session=0 limit 1'):
+                me = s(row[0]) or me
+        except Exception:
+            pass
     rows = list(con.execute(
         'select local_type,real_sender_id,create_time,message_content from "%s" order by sort_seq desc limit ?' % table,
         (n,)))
@@ -599,7 +547,7 @@ def main():
 
     if cmd == 'who':
         keys = load_keys(dbroot)
-        ready = all(k in keys for k in ('message/message_0.db', 'contact/contact.db', 'session/session.db'))
+        ready = all(k.replace('/', os.sep) in keys for k in ('message/message_0.db', 'contact/contact.db', 'session/session.db'))
         print(json.dumps({'ok': True, 'account': acc, 'dbroot': dbroot, 'keys_ready': ready,
                           'db_count': len(keys)}, ensure_ascii=False))
         return

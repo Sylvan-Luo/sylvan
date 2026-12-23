@@ -59,3 +59,6 @@ wxr raw <子命令> …         透传给 wxread，输出原始 JSON（调试）
 ## 语音消息转文字（2026-12-09）
 `~/tools/wechat-read/wxvoice 名字 [N]`：取某私聊最近 N 条语音（media_0.db 的 VoiceInfo，微信 4.x 格式 `#!OPUS_RAW_V1`+3 字节头+[2 字节小端长度+opus 包]），
 用 ~/.venvs/wxvoice（PyAV）解码成 48k wav，再用 ~/.venvs/callcue 的 mlx-whisper（large-v3-turbo，先降到 16k）转文字。只读、本人账号。
+
+## 双开（2026-12-23）
+`wxr --acct 2 …` 读副号；不写就是主号。号码和认号办法见 `~/tools/wechat/README.md`「双开」一节。12-23 以前是读“最近有新消息的那个数据目录”，现在固定按号读。

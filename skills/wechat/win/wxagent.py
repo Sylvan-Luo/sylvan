@@ -133,7 +133,14 @@ def _tray_rect():
 
     class NII(ctypes.Structure):
         _fields_ = [('cbSize', wintypes.DWORD), ('hWnd', wintypes.HWND), ('uID', wintypes.UINT), ('guidItem', ctypes.c_byte * 16)]
-    tray = win32gui.FindWindow(None, 'WxTrayIconMessageWindow')
+    import win32process, wxacct
+    want = wxacct.window_pid(); tray = 0; w = 0
+    while want:                             # 双开时每个微信各有一个托盘窗口：只要当前号那个进程的
+        w = win32gui.FindWindowEx(0, w, None, 'WxTrayIconMessageWindow')
+        if not w:
+            break
+        if win32process.GetWindowThreadProcessId(w)[1] == want:
+            tray = w; break
     if not tray:
         return None
     for uid in (0, 1):
@@ -231,7 +238,9 @@ def reopen_from_tray(h, to_back=True):
 
 
 # ---------------------------------------------------------------- 托盘模式（窗口挪到屏幕外）
-HIDDEN = os.path.join(HERE, 'hidden.json')
+import wxacct
+SFX = '' if wxacct.ACCT == '1' else '_' + wxacct.ACCT      # 副号的托盘记录、截图单独存
+HIDDEN = os.path.join(HERE, 'hidden%s.json' % SFX)
 
 
 def _taskbar(h, add):
@@ -563,6 +572,8 @@ def write_feed(feed):
 
 
 def loop(interval=4.0):
+    if wxacct.ACCT != '1':
+        raise SystemExit('常驻识别只给主号用；副号的新消息用 wxr --acct 2 或 cui-watch wechat 名字 --acct 2')
     try:
         with open(FEED, encoding='utf-8') as f:
             feed = json.load(f)
@@ -750,6 +761,10 @@ def recheck(h, name, why, group=False):
     """粘贴前 / 按回车前再核一次：微信主窗口在前台、当前聊天标题完全一致、不是群。返回 None 表示通过，否则是原因。"""
     if TEST_MISMATCH and name == FILEHELPER and TEST_STAGE.get(why) == TEST_MISMATCH:
         name = '后勤测试不存在的名字ZZ'
+    import wxacct
+    bad = wxacct.window_ok(h)          # 双开：窗口必须属于指定的号，查不出也停
+    if bad:
+        return '%s：%s，已停止' % (why, bad)
     f = win32gui.GetForegroundWindow()
     if f != h:
         return '%s：前台已经不是微信主窗口（是「%s」），已停止' % (why, win32gui.GetWindowText(f)[:30])
@@ -817,6 +832,10 @@ def open_chat(name, group=False):
     h = L.find_main()
     if not h:
         return False, '没找到微信窗口', 0, 0
+    import wxacct
+    bad = wxacct.window_ok(h)
+    if bad:
+        return False, bad + '，没有动微信', 0, 0
     prev = win32gui.GetForegroundWindow()
     open(BUSY, 'w').close()        # 告诉后台识别先停一停
     global _WAS_HIDDEN
@@ -887,10 +906,11 @@ def open_chat(name, group=False):
         # 第一行是搜索框本身，核对一下确实输进去了
         # 新版微信的搜索弹窗有时不含输入框本身（第一行直接是“联系人”分区），这时跳过这项核对，
         # 后面仍要求“联系人”分区里有名字完全一致的一项
-        box_missing = bool(res) and res[0][4].replace(' ', '') in SECTION_WORDS
+        # 分区标题前的小图标会被 OCR 认成单独一个字（副号实测：“六”+“搜索网络结果”），所以看第一行里有没有分区标题（12-23）
+        box_missing = any(q[1] - res[0][1] < 15 and (q[4].replace(' ', '') in SECTION_WORDS or q[4].replace(' ', '').startswith('搜索网络')) for q in res)
         if not res or (not box_missing and not same_name(res[0][4], name)):
             L.key(win32con.VK_ESCAPE)
-            pimg.save(os.path.join(HERE, 'last_search.png'))
+            pimg.save(os.path.join(HERE, 'last_search%s.png' % SFX))
             return False, '搜索框里的字和要找的名字对不上（截图 last_search.png）', h, prev
         sec = None; target = None
         for x, y, w, hh, txt in (res if box_missing else res[1:]):
@@ -904,7 +924,7 @@ def open_chat(name, group=False):
                 target = (x + w / 2, y + hh / 2); break
         if not target:
             L.key(win32con.VK_ESCAPE)
-            pimg.save(os.path.join(HERE, 'last_search.png'))
+            pimg.save(os.path.join(HERE, 'last_search%s.png' % SFX))
             return False, '搜索结果的“%s”里没有名字完全一致的「%s」（截图 last_search.png；识别到：%s）' % ('群聊/最常使用' if group else '联系人/功能/最常使用', name, ' | '.join(q[4] for q in res)), h, prev
         if not L.click_in(h, pl + target[0], pt + target[1]):
             L.key(win32con.VK_ESCAPE)
@@ -973,21 +993,21 @@ def send(name, text, dry=False, group=False):
     L.set_clip(text)
     L.key(win32con.VK_CONTROL, ord('V')); time.sleep(0.35)
     if dry:
-        img = L.capture(h); img.save(os.path.join(HERE, 'last_send.png'))
+        img = L.capture(h); img.save(os.path.join(HERE, 'last_send%s.png' % SFX))
         abort_input(h)          # 草稿模式：把输入框清空，不发送
         restore_fg(prev)
         return {'ok': True, 'dry': True, 'msg': '已在「%s」的输入框里试填（未发送，已清空）' % msg}
     why = recheck(h, name, '发送前复核', group)
     if why:
         cleared = abort_input(h)
-        L.capture(h).save(os.path.join(HERE, 'last_send.png'))
+        L.capture(h).save(os.path.join(HERE, 'last_send%s.png' % SFX))
         restore_fg(prev)
         return {'ok': False, 'msg': why + '（没有按回车；输入框%s，剪贴板已还原）' % ('已清空' if cleared else '因微信不在前台没去清，请看一眼')}
     L.key(win32con.VK_RETURN); time.sleep(0.9)
-    img = L.capture(h); img.save(os.path.join(HERE, 'last_send.png'))
+    img = L.capture(h); img.save(os.path.join(HERE, 'last_send%s.png' % SFX))
     # 校验：聊天区（标题栏以下、输入框以上）右侧应出现刚发的内容
     lay = Layout(img, s)
-    tail = L.ocr(img, (lay.list_right + (lay.W - lay.list_right) * 0.25, int(80 * s), lay.W, lay.H - int(190 * s)))
+    tail = L.ocr(img, (lay.list_right + (lay.W - lay.list_right) * 0.25, int(80 * s), lay.W, lay.H - int(152 * s)))      # 截到输入框上沿（12-23：原来少截一行，最底下那条看不到）
     seen = re.sub(r'[\W_]', '', ''.join(x[4] for x in tail))
     probe = re.sub(r'[\W_]', '', text)
     restore_fg(prev)

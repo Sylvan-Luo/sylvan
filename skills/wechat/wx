@@ -16,6 +16,8 @@
   wx start | stop         启动 / 停止笔记本上的常驻识别（start 也会顺带更新笔记本上的脚本）
   wx watch                mini 上的常驻轮询（LaunchAgent com.user.wechat-watch 跑的就是它）
   wx install | uninstall  安装 / 卸载 mini 上的 LaunchAgent
+  --acct N               操作哪个微信号：1=主号（默认，不用写），2=副号。副号目前只能给「文件传输助手」发；只支持 send / sendfile / read / scan / show / hide
+  wx badge on|off         副号窗口顶上的橙色“副号”标签
   wx groups|private|ignore 加/删 名字    手动纠正分类（存在笔记本的 config.json）
 """
 import sys, os, json, time, base64, subprocess, shutil
@@ -34,6 +36,7 @@ HOST = os.environ.get('WX_HOST', 'mac')
 WDIR = r'C:\Users\<WinUser>\AppData\Local\ClaudeWx'
 PY = r'C:\Users\<WinUser>\AppData\Local\Programs\Python\Python310\python.exe'
 PYW = r'C:\Users\<WinUser>\AppData\Local\Programs\Python\Python310\pythonw.exe'
+ACCT = '1'
 LABEL = 'com.user.wechat-watch'
 PLIST = os.path.join(HOME, 'Library', 'LaunchAgents', LABEL + '.plist')
 
@@ -55,6 +58,10 @@ def wsh(ps, timeout=120):
     return tsx('sh', HOST, '--timeout', str(timeout), '--cwd', WDIR, ps, timeout=timeout + 30)
 
 
+def acct_args():
+    return ['--acct', ACCT] if ACCT != '1' else []
+
+
 def b64(s):
     return base64.b64encode(s.encode('utf-8')).decode()
 
@@ -62,7 +69,7 @@ def b64(s):
 def ensure_code():
     """本地 win/ 下的脚本有改动就推到笔记本（按内容哈希）。"""
     import hashlib
-    hsh = hashlib.sha1(b''.join(open(os.path.join(TOOL, 'win', f), 'rb').read() for f in ('wxagent.py', 'wxlib.py', 'wxfile.py'))).hexdigest()
+    hsh = hashlib.sha1(b''.join(open(os.path.join(TOOL, 'win', f), 'rb').read() for f in ('wxagent.py', 'wxlib.py', 'wxfile.py', 'wxacct.py', 'wxbadge.py'))).hexdigest()
     mark = os.path.join(DATA, 'pushed.sha')
     try:
         if open(mark).read().strip() == hsh:
@@ -77,7 +84,7 @@ def ensure_code():
 
 def agent(*args, timeout=120):
     ensure_code()
-    ps = "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; & '%s' -X utf8 wxagent.py %s" % (PY, ' '.join(args))
+    ps = "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; & '%s' -X utf8 wxagent.py %s" % (PY, ' '.join(list(args) + acct_args()))
     rc, out, err = wsh(ps, timeout)
     line = [l for l in out.strip().splitlines() if l.strip().startswith('{')]
     if not line:
@@ -146,14 +153,16 @@ WXR = os.path.join(HOME, 'tools', 'wechat-read', 'wxr')
 
 
 def group_allow():
+    if ACCT != '1':          # 白名单按号分开；副号现在没有任何可发的群
+        return []
     try:
         return [l.strip() for l in open(ALLOW, encoding='utf-8') if l.strip() and not l.lstrip().startswith('#')]
     except OSError:
         return []
 
 
-def wxr_json(*args, timeout=240):
-    r = subprocess.run([WXR] + list(args) + ['--json'], capture_output=True, text=True, timeout=timeout)
+def wxr_json(*args, timeout=240, acct=None):
+    r = subprocess.run([WXR] + list(args) + (list(acct) if acct is not None else acct_args()) + ['--json'], capture_output=True, text=True, timeout=timeout)
     line = [l for l in r.stdout.splitlines() if l.strip().startswith('{')]
     return json.loads(line[-1]) if line else None
 
@@ -190,6 +199,29 @@ def verify_group_sent(name, text, t0):
     return out
 
 
+def acct2_guard(name):
+    if ACCT != '1' and name.strip().lower() not in ('文件传输助手', 'filehelper'):
+        raise SystemExit('副号（2 号）目前只允许发给「文件传输助手」；要给别人发，先由后勤组长请示老板')
+
+
+def acct2_check(r, text, t0):
+    """副号真发后核对：副号的库里有这条，主号的库里没有。"""
+    def has(acct):
+        d = wxr_json('read', 'filehelper', '5', acct=acct) or {}
+        if not d.get('ok'):
+            return None
+        return any(m.get('who') == 'me' and m.get('ts', 0) >= t0 - 5 and (m.get('text') or '').strip() == text.strip() for m in d.get('messages', []))
+    got = None
+    for _ in range(3):
+        got = has(['--acct', '2'])
+        if got:
+            break
+        time.sleep(4)
+    main = has([])
+    r['wxr_check'] = {'副号里有': got, '主号里有': main}
+    r['msg'] += '；数据库已核对：是副号发的' if got and main is False else '；已发出，但数据库没核对上，先别重发，请告诉后勤'
+
+
 def sendfile(name, path, dry=False, extra=()):
     """给私聊好友发送一个文件。path 是 mini 上的本地文件，先推到笔记本再发（群聊会被 open_chat 拒绝）。"""
     ensure_code()
@@ -202,7 +234,7 @@ def sendfile(name, path, dry=False, extra=()):
         raise SystemExit('推送文件到笔记本失败：' + (err or out))
     remote_path = remote_dir + '\\' + os.path.basename(path)
     ps = ("$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; & '%s' -X utf8 wxfile.py %s %s %s"
-          % (PY, b64(name), b64(remote_path), ' '.join((['--send'] if not dry else []) + list(extra))))
+          % (PY, b64(name), b64(remote_path), ' '.join((['--send'] if not dry else []) + list(extra) + acct_args())))
     rc, out, err = wsh(ps, 120)
     line = [l for l in out.strip().splitlines() if l.strip().startswith('{')]
     if not line:
@@ -212,7 +244,7 @@ def sendfile(name, path, dry=False, extra=()):
 
 def push_code():
     rc, out, err = tsx('sh', HOST, "New-Item -ItemType Directory -Force '%s' | Out-Null" % WDIR)
-    rc, out, err = tsx('push', HOST, '-f', os.path.join(TOOL, 'win', 'wxagent.py'), os.path.join(TOOL, 'win', 'wxlib.py'), os.path.join(TOOL, 'win', 'wxfile.py'), '-d', WDIR)
+    rc, out, err = tsx('push', HOST, '-f', os.path.join(TOOL, 'win', 'wxagent.py'), os.path.join(TOOL, 'win', 'wxlib.py'), os.path.join(TOOL, 'win', 'wxfile.py'), os.path.join(TOOL, 'win', 'wxacct.py'), os.path.join(TOOL, 'win', 'wxbadge.py'), '-d', WDIR)
     if rc != 0:
         raise SystemExit('推送脚本失败：' + err + out)
 
@@ -227,6 +259,11 @@ def feed_remote():
         return None
 
 
+def badge_start(arg=''):
+    """拉起副号标签（独立进程、单实例；wx badge off 关过就自己退出）。"""
+    return wsh("$r=Invoke-CimMethod Win32_Process Create -Arguments @{CommandLine='\"%s\" -X utf8 wxbadge.py %s'; CurrentDirectory='%s'}; \"started $($r.ProcessId) rc=$($r.ReturnValue)\"" % (PYW, arg, WDIR), 30)
+
+
 def start(force_push=True):
     if force_push:
         ensure_code()
@@ -237,6 +274,7 @@ def start(force_push=True):
           "-WindowStyle Hidden -PassThru | Select-Object -ExpandProperty Id") % (PYW, WDIR)
     rc, out, err = wsh(ps)
     print('笔记本上的识别进程已启动，pid', out.strip(), err.strip())
+    badge_start()          # 开机后随识别进程一起恢复
 
 
 def stop(quiet=False, show=True):
@@ -439,7 +477,26 @@ def main():
     a = sys.argv[1:]
     if not a or a[0] in ('-h', '--help', 'help'):
         print(__doc__); return
+    global ACCT
+    for i, x in enumerate(a):
+        if x == '--acct' or x.startswith('--acct='):
+            ACCT = x.split('=', 1)[1] if '=' in x else (a[i + 1] if i + 1 < len(a) else '')
+            del a[i:i + (1 if '=' in x else 2)]
+            break
+    if ACCT not in ('1', '2'):
+        raise SystemExit('--acct 只能是 1（主号）或 2（副号）')
+    if not a:
+        print(__doc__); return
     c = a[0]
+    if ACCT != '1' and c not in ('send', 'sendfile', 'read', 'scan', 'show', 'hide'):
+        raise SystemExit('副号不支持 wx %s（看副号的消息用 wxr --acct 2）' % c)
+    if c == 'badge' and len(a) > 1 and a[1] in ('on', 'off'):
+        ensure_code()
+        if a[1] == 'off':
+            rc, out, err = wsh("& '%s' -X utf8 wxbadge.py stop" % PY, 30)
+        else:
+            rc, out, err = badge_start('on')
+        print(out.strip(), err.strip()); return
     if c == 'status':
         status()
     elif c == 'inbox':
@@ -452,6 +509,7 @@ def main():
         if tm and args[0] not in ('文件传输助手', 'filehelper'):
             raise SystemExit('--test-mismatch 只能对 文件传输助手 用')
         text = ' '.join(args[1:]) if len(args) > 2 else args[1]
+        acct2_guard(args[0])
         extra = []
         if args[0] in group_allow():        # 白名单群（12-21）：先用微信数据库确认它确实是群
             ok, why = confirm_group(args[0])
@@ -461,6 +519,8 @@ def main():
         t0 = time.time()
         with fg_lock():
             r = agent('send', b64(args[0]), b64(text), *(['--dry'] if '--dry' in a else []), *tm, *extra, timeout=90)
+        if ACCT != '1' and r.get('ok') and not r.get('dry'):
+            acct2_check(r, text, t0)
         if extra and r.get('ok') and not r.get('dry'):
             v = verify_group_sent(args[0], text, t0)
             r['wxr_check'] = v
@@ -478,6 +538,7 @@ def main():
         if tm and args[0] not in ('文件传输助手', 'filehelper'):
             raise SystemExit('--test-mismatch 只能对 文件传输助手 用')
         path = os.path.expanduser(' '.join(args[1:]))
+        acct2_guard(args[0])
         gx = []
         if args[0] in group_allow():        # 白名单群（12-22，工单 7d5b03ff）：先用微信数据库确认它确实是群
             ok, why = confirm_group(args[0])
@@ -487,6 +548,8 @@ def main():
         t0 = time.time()
         with fg_lock():
             r = sendfile(args[0], path, dry='--dry' in a, extra=tm + gx)
+        if ACCT != '1' and r.get('ok') and r.get('sent'):
+            acct2_check(r, '[文件：%s]' % os.path.basename(path), t0)
         if gx and r.get('ok') and r.get('sent'):
             v = verify_group_sent(args[0], '[文件：%s]' % os.path.basename(path), t0)
             r['wxr_check'] = v
