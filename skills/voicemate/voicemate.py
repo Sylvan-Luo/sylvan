@@ -13,6 +13,7 @@ VOICE = os.environ.get("VOICEMATE_VOICE", "longanwen_v3")
 TTS_SR = 24000
 TTS_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 CONF["silence"] = 0.5                     # 停顿 0.5 秒算说完一句
+DRY = "--dry" in sys.argv                # 体检：窗口隐藏、不开麦克风，20 秒后退出
 REC_DIR = os.path.join(os.path.expanduser("~"), "Documents", "voicemate记录")
 
 class TTSStream:
@@ -207,7 +208,9 @@ class App:
     def __init__(self):
         import tkinter as tk
         self.tk, self.ev = tk, queue.Queue()
-        r = self.root = tk.Tk(); r.title("语音助理 小安（voicemate）"); r.attributes("-topmost", True)
+        r = self.root = tk.Tk()
+        if DRY: r.withdraw()
+        r.title("语音助理 小安（voicemate）"); r.attributes("-topmost", True)
         s = r.winfo_fpixels("1i") / 96.0
         r.geometry("%dx%d+60+60" % (int(560 * s), int(520 * s))); r.configure(bg="#f7f9fc")
         self.listening = True
@@ -231,7 +234,7 @@ class App:
         def sink(frame, info):
             if info is not None: self.ev.put(("status", "麦克风：" + info)); return
             if self.listening: self.core.feed(frame)
-        threading.Thread(target=capture, args=("me", sink, self.stop_cap), daemon=True).start()
+        if not DRY: threading.Thread(target=capture, args=("me", sink, self.stop_cap), daemon=True).start()
         r.protocol("WM_DELETE_WINDOW", self.quit)
         r.after(40, self.poll)
 
@@ -301,4 +304,10 @@ if __name__ == "__main__":
             import ctypes; ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
-        App().root.mainloop()
+        app = App()
+        if DRY:
+            def done():
+                logf("voicemate dry", "OK 界面已建好，大脑" + ("在线" if app.core.link.connected.is_set() else "未连上"), "状态:", app.status.cget("text")[:60])
+                app.quit()
+            app.root.after(20000, done)
+        app.root.mainloop()
