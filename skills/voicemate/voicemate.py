@@ -148,7 +148,7 @@ class Speakers:
         if self.ex is None or len(a) < 16000 * 0.6:
             return {"level": "unenrolled"} if owner_missing else {"level": "stranger", "name": "没认出", "score": None}
         v = self.emb(a)
-        best, sc = max(((n, float(v @ np.array(p["emb"]))) for n, p in self.prints.items()), key=lambda x: x[1])
+        best, sc = max(((n, max(float(v @ np.array(e)) for e in self.embs(p))) for n, p in self.prints.items()), key=lambda x: x[1])
         if owner_missing:
             return {"level": "known", "name": best, "score": round(sc, 2)} if sc >= HI else {"level": "unenrolled", "score": round(sc, 2)}
         lv = ("boss" if best == OWNER else "known") if sc >= HI else ("maybe" if best == OWNER and sc >= LO else "stranger")
@@ -163,9 +163,17 @@ class Speakers:
             if float(np.sqrt(np.mean(seg * seg))) > 0.006: segs.append(self.emb(seg))
         if len(segs) < 4: raise RuntimeError("有效录音太短（%d 段），请靠近麦克风再念一遍" % len(segs))
         m = np.mean(segs, 0); m = m / np.linalg.norm(m)
-        self.prints[name] = {"emb": [round(float(x), 6) for x in m], "n": len(segs), "t": time.strftime("%Y-%m-%d %H:%M")}
+        # 同一个人可以登记多份（不同状态、不同环境），识别时取各份里最高的相似度；最多留 8 份，超了去掉最早的
+        old = self.prints.get(name) or {}
+        lst = (old.get("embs") or ([old["emb"]] if old.get("emb") else [])) + [[round(float(x), 6) for x in m]]
+        ts = (old.get("ts") or ([old["t"]] if old.get("t") else [])) + [time.strftime("%Y-%m-%d %H:%M")]
+        self.prints[name] = {"embs": lst[-8:], "ts": ts[-8:], "t": ts[-1]}
         self.save()
         return len(segs), min(float(e @ m) for e in segs)
+
+    @staticmethod
+    def embs(p):
+        return p.get("embs") or ([p["emb"]] if p.get("emb") else [])
 
     def delete(self, name):
         self.prints.pop(name, None); self.save()
@@ -571,7 +579,7 @@ class App:
                 frames = self.core.enroll_buf; self.core.enroll_buf = []
                 try:
                     n, low = self.core.spk.enroll(nm, np.concatenate(frames) if frames else np.zeros(0, np.float32))
-                    st.config(text="登记好了：%s（%d 段，稳定度 %.2f）。以后说话会标出是谁。" % (nm, n, low)); refresh()
+                    st.config(text="登记好了：%s 第 %d 份（%d 段，稳定度 %.2f）。可以换个状态再登记一份，识别时取最像的那份。" % (nm, len(Speakers.embs(self.core.spk.prints[nm])), n, low)); refresh()
                 except Exception as e:
                     st.config(text="没登记成功：%s" % e)
                 btn.config(state="normal")
@@ -583,7 +591,7 @@ class App:
         lb = tk.Listbox(w, height=4); lb.pack(fill="x", padx=10)
         def refresh():
             lb.delete(0, "end")
-            for k, v in self.core.spk.prints.items(): lb.insert("end", "%s　（%s 登记）" % (k, v.get("t", "")))
+            for k, v in self.core.spk.prints.items(): lb.insert("end", "%s　共 %d 份（最近一次 %s）" % (k, len(Speakers.embs(v)), v.get("t", "")))
         def delete():
             sel = lb.curselection()
             if sel:
