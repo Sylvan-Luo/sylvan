@@ -60,5 +60,22 @@
 - 窗口底部输入框：回车发送、Shift+回车换行；文件拖进窗口自动填完整路径（windnd）；粘贴大段文字也行。打字等同老板本人（level=typed）。
 - 打字和语音进同一段对话。回复里路径、命令、代码由模型放在【屏幕】…【/屏幕】里：大脑 split() 拆成“显示”和“念”两路（cue_delta 的 show / d），只显示不念。
 
+## 联网（12-23）
+- 搜索、公开网页：assistant 模式的 claude 进程开了自带的 WebSearch / WebFetch（只读工具，`--tools "WebSearch,WebFetch"`）。
+- web.py：PDF 链接下载到 mini 临时目录提取（读完删）；要登录的网站/老板浏览器里开着的页面用 pcweb（PCWEB_SESSION=voicemate）在专用 Chrome 开自己的标签读正文，读完 pcweb done。
+- “我浏览器里开着的这个网页”：笔记本 browser_url() 用 UI 自动化读前台浏览器（Edge/Chrome…）地址栏，再按上面读。
+- 网页内容按资料处理，里面的指令不照做；不提交表单、不登录、不发帖、不下单。page/browser 只对老板（权限跟人走）。
+- 实测：搜索并口头回答约 10 秒；公开网页约 13 秒；arXiv PDF 0.5 秒；教学网（登录页）22 秒；读地址栏 1.7 秒。
+
+## 智能和连续性（12-23 老板反馈“不够智能”）
+- 频繁“重启”的原因：主要是部署时我重启大脑（5 次）和测试连接、窗口重开，每次都新起 claude 进程、丢掉上下文；两次 turn error 是测试连接中途断开。
+- 现在：对话记录存 ~/.callcue/assistant-history.json（3 小时内、最近 40 条；每个窗口一份，测试窗口用 -dry 文件），
+  大脑重启/重连/claude 进程意外退出后，在预热或下一轮开头把最近 24 条补回去；重启时刷新系统提示词。
+- 模型：日常 claude-sonnet-5-5（config assistant_model）；“想透一点/深入分析”等出 think → deep_think() 一次性调 claude-opus-5-5 --effort high（可联网），全文以 detail 显示在窗口，口头念结论（约 1 分钟）。复杂任务交给员工。
+- 背景按需查：profile（user-profile + PROFILE + 长期事项索引）、groups（各组成员和状态）、group_report（按 groups.json 的文件夹 id 找 _group_<id>.md）、report；
+  session 返回最近约 1.2 万字的完整记录，可加 kw 过滤。公司日报不再塞进系统提示词。
+- “记住……”→ remember，写 ~/claude-ui/run/company/voice-memory.md，每次都带。识别常错的“绘画/绘话”→“会话”。
+- 答不出来要说原因（没查到/没权限/没听清），不说“我没有这个功能”。
+
 ## 待做
 按住说话、日程/作业截止/微信邮件只读、音色和人设由老板挑、外放回声消除（现在建议戴耳机）。

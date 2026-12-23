@@ -11,5 +11,6 @@ description: 语音助理 voicemate（“小安”）：老板在笔记本上直
 - 能看屏幕（截前台窗口给模型讨论，不落盘）、能查看和操作笔记本文件（files.py：ls/find/read/open 不确认；mkdir/copy/move/rename/zip/unzip/recycle/put/tidy 弹卡；删除只进回收站、覆盖、超 20 个、系统目录是红卡）。
 - 声纹（12-23）：笔记本本地 sherpa-onnx + CAM++，声纹只存笔记本 voiceprints.json；权限跟人走：只有认出是老板（≥0.70）、打字、或还没登记时才执行动作，别人只聊天；登记只在本人在场同意时做，不要用老板以前的录音登记。
 - 打字：窗口底部输入框（打字=老板本人），拖文件填路径；路径/命令放【屏幕】只显示不念。
+- 能联网（自带 WebSearch/WebFetch；登录网站和老板浏览器里开着的页面用 pcweb 自己的标签读，读完 done）；日常 Sonnet，难题交 Opus（think），复杂任务交员工；对话记录持久化，重启不断片；“记住”写 voice-memory.md。
 - 改动作/人设在 assistant.py；文件测试只在桌面临时测试文件夹里做，测完移到回收站，不碰老板原有文件；自测只对自己新开的测试会话发，测完删；对会话的测试计划先 peer 后勤组长。离线检查要把 Agent._do 换成假的，别让口头“对”真发出去。
 - 测试：`python voicemate.py --file x.wav`（静音回放）。碰老板麦克风、弹窗口前先报测试计划给组长。

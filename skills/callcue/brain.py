@@ -133,7 +133,7 @@ class Call:
         if mode == "assistant" and assistant:      # voicemate：老板的语音助理
             self.model = cfg.get("assistant_model", model)
             self.system = assistant.system_prompt()
-            self.agent = assistant.Agent(self)
+            self.agent = assistant.Agent(self, (background or "main").replace("client=", ""))
         elif mode == "mock":                    # 模拟面试官：background = JD 文字（或预置 JD 名）
             jd = mock.read_jd(cfg, background.strip()) or background
             self.model = cfg.get("mock_model", model)
@@ -164,15 +164,21 @@ class Call:
     async def ensure(self):
         if self.proc and self.proc.returncode is None:
             return
+        if self.proc is not None and self.mode == "assistant" and assistant:      # 重启：提示词刷新（新记住的事、最新请示）
+            try: self.system = assistant.system_prompt()
+            except Exception as e: log("system refresh fail", e)
         work = D / "work"; work.mkdir(exist_ok=True)
         self.proc = await asyncio.create_subprocess_exec(
             CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-            "--include-partial-messages", "--verbose", "--model", self.model, "--tools", "",
+            "--include-partial-messages", "--verbose", "--model", self.model,
+            *(["--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch"] if self.mode == "assistant" else ["--tools", ""]),
             "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
             "--disable-slash-commands", "--system-prompt", self.system,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=open(D / "claude.err", "ab"),
             cwd=str(work), env=clean_env(), limit=4 * 1024 * 1024)
         log("claude started", self.proc.pid, self.model)
+        if getattr(self, "agent", None) and self.agent.hist:     # 进程是新起的：下一轮把最近对话补回去
+            self.agent.need_restore = True
 
     def add(self, who, text, spk=None):
         if self.mode == "assistant":
@@ -238,7 +244,11 @@ class Call:
         """开通话时先空跑一轮，把系统提示词放进缓存（否则第一句要多等 3 秒）。"""
         self.busy = True
         try:
-            await self._ask("（通话马上开始。现在只回复一个字：好）", silent=True)
+            ag = getattr(self, "agent", None)
+            pre = ""
+            if ag and ag.need_restore and ag.hist:          # 重启/重连：预热时就把最近对话补回去，第一句不用多等
+                pre = ag.restore_note() + "\n\n"; ag.need_restore = False
+            await self._ask(pre + "（通话马上开始。现在只回复一个字：好）", silent=True)
         except Exception as e:
             log("warm fail", e)
         finally:
@@ -258,6 +268,11 @@ class Call:
 
     async def _ask1(self, msg, silent=False):
         await self.ensure()
+        ag = getattr(self, "agent", None)
+        if ag and ag.need_restore and ag.hist and not silent:     # 新起的进程：把最近对话补回去再问
+            ag.need_restore = False
+            note = ag.restore_note()
+            msg = note + "\n\n" + msg if isinstance(msg, str) else [{"type": "text", "text": note}] + msg
         full, sent, shown = "", 0, 0
         self.cue_id += 1; cid = self.cue_id
         t0 = time.time(); first = None
@@ -375,6 +390,8 @@ class Brain:
                     loop.create_task(call.agent.on_click(m.get("id"), bool(m.get("ok"))))
                 elif t == "screen" and call and getattr(call, "agent", None):   # 语音助理：笔记本发回的截图
                     call.agent.on_screen(m)
+                elif t == "browser" and call and getattr(call, "agent", None):  # 语音助理：老板前台浏览器的网址
+                    call.agent.on_browser(m)
                 elif t == "actlog":
                     await send({"t": "actlog", "items": assistant.actlog_items(30) if assistant else []})
                 elif t == "again" and call:

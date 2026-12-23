@@ -247,6 +247,33 @@ def grab_screen(maxside=1600):
     b = io.BytesIO(); im.save(b, "JPEG", quality=78)
     return base64.b64encode(b.getvalue()).decode(), t, size
 
+BROWSERS = ("msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "360se.exe", "qqbrowser.exe", "sogouexplorer.exe")
+UIA_PS = r"""
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$e = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]%d)
+$c = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit)
+foreach ($x in $e.FindAll([Windows.Automation.TreeScope]::Descendants, $c)) {
+  $n = $x.Current.Name
+  if ($n -match '地址|Address|搜索栏|URL|网址') { try { $x.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value; break } catch {} }
+}
+"""
+
+def browser_url():
+    """老板正在看的浏览器窗口的网址（UI 自动化读地址栏，只读）。返回 (url, 标题, 错误)。"""
+    import ctypes, subprocess
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    h, title, _ = _target_window()
+    if not h: return "", "", "没找到窗口"
+    pid = ctypes.c_ulong(); u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+    hp = k.OpenProcess(0x1000, False, pid.value); buf = ctypes.create_unicode_buffer(512); n = ctypes.c_ulong(512)
+    k.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(n)); k.CloseHandle(hp)
+    exe = os.path.basename(buf.value).lower()
+    if exe not in BROWSERS: return "", title, "前台窗口不是浏览器（%s：%s）" % (exe, title[:30])
+    r = subprocess.run(["powershell", "-NoProfile", "-Command", UIA_PS % h], capture_output=True, text=True,
+                       timeout=15, creationflags=0x08000000, encoding="utf-8", errors="replace")
+    url = (r.stdout or "").strip().splitlines()
+    return (url[0].strip() if url else ""), title, ("" if url else "地址栏没读到")
+
 def norm(t):
     return re.sub(r"[\s，。！？、,.!?：:；;“”\"'…~—-]", "", t)
 
@@ -263,7 +290,7 @@ class Core:
         self.link = BrainLink(self.on_brain, lambda s: ui("status", s))
         self.backlog = []
         def on_conn():
-            self.link.send({"t": "start", "mode": "assistant", "background": ""})
+            self.link.send({"t": "start", "mode": "assistant", "background": "client=" + ("dry" if DRY or mute else "main")})
             time.sleep(1.5)
             for t in self.backlog: self.link.send({"t": "text", "who": "me", "text": t})
             self.backlog = []
@@ -364,7 +391,9 @@ class Core:
             self.speak_end = time.time() + 2
             self.ui("reply_done", self.show)
         elif t in ("confirm", "card_done"): self.ui(t, m)
+        elif t == "detail": self.ui("detail", (m.get("title", "详细"), m.get("text", "")))
         elif t == "screen_req": threading.Thread(target=self._shot, daemon=True).start()
+        elif t == "browser_req": threading.Thread(target=self._browser, daemon=True).start()
         elif t == "actlog": self.ui("actlog", m.get("items") or [])
         elif t == "status": self.ui("status", m["msg"])
         elif t == "err": self.ui("status", "出错：" + m["msg"])
@@ -378,6 +407,14 @@ class Core:
             self.ui("status", "看了一眼：" + title[:30])
         except Exception as e:
             logf("voicemate 截图失败", repr(e)); self.link.send({"t": "screen", "err": repr(e)[:100]})
+
+    def _browser(self):
+        try:
+            url, title, err = browser_url()
+        except Exception as e:
+            url, title, err = "", "", repr(e)[:100]
+        logf("voicemate 浏览器网址", url[:80], title[:30], err)
+        self.link.send({"t": "browser", "url": url, "title": title, "err": err})
 
     def act(self, aid, ok):
         self.link.send({"t": "act", "id": aid, "ok": ok})
@@ -429,7 +466,7 @@ class App:
         self.card_hint = tk.Label(cb, bg="#fff4d6", fg="#7a4b00", font=("Microsoft YaHei", 9), anchor="w"); self.card_hint.pack(side="left", padx=4)
         self.card_after = self.big
         self.txt = tk.Text(r, font=("Microsoft YaHei", 11), wrap="word", relief="flat"); self.txt.pack(fill="both", expand=True, padx=8, pady=6)
-        self.txt.tag_config("me", foreground="#555"); self.txt.tag_config("other", foreground="#b26a00"); self.txt.tag_config("bot", foreground="#1f4e9c"); self.txt.tag_config("partial", foreground="#aab")
+        self.txt.tag_config("me", foreground="#555"); self.txt.tag_config("other", foreground="#b26a00"); self.txt.tag_config("detail", foreground="#1a2b4c", background="#f2f6ec", lmargin1=12, lmargin2=12); self.txt.tag_config("bot", foreground="#1f4e9c"); self.txt.tag_config("partial", foreground="#aab")
         foot = tk.Frame(r, bg="#f7f9fc"); foot.pack(side="bottom", fill="x", padx=8, pady=(0, 6))
         tk.Label(foot, text="建议戴耳机（外放时也能用，但偶尔会把自己的声音当成你在说话）。默认不录音。", fg="#888", bg="#f7f9fc",
                  font=("Microsoft YaHei", 9)).pack(anchor="w")
@@ -567,6 +604,8 @@ class App:
                 elif k == "reply": self.big.config(text=p)
                 elif k == "reply_done": self.line("bot", p.strip())
                 elif k == "interrupt" and p: self.big.config(text="（" + p + "）")
+                elif k == "detail":
+                    self.txt.insert("end", "——%s——\n%s\n——————\n" % p, "detail"); self.txt.see("end")
                 elif k == "confirm": self.show_card(p)
                 elif k == "card_done": self.card_done(p)
                 elif k == "actlog": self.actlog = p; self.fill_log()
@@ -673,6 +712,10 @@ if __name__ == "__main__":
         print("\n".join(rows))
         print("共 %d 句：判对 %d，认不准 %d，认错 %d；每句耗时 平均 %.0f ms" % (len(rows), ok, mid, bad, 1000 * sum(ts) / len(ts)))
         os.remove(VP_FILE)
+    elif "--url" in sys.argv:         # 自测：读前台浏览器网址（只读）
+        try: import ctypes; ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception: pass
+        t0 = time.time(); print(browser_url(), "%.1fs" % (time.time() - t0))
     elif "--shot" in sys.argv:          # 自测：截一张存到 %TEMP%\vm_shot.jpg
         import base64
         try: import ctypes; ctypes.windll.shcore.SetProcessDpiAwareness(1)
