@@ -28,6 +28,7 @@ class TTSStream:
         ev = json.loads(self.ws.recv())
         if ev["header"].get("event") != "task-started":
             raise RuntimeError(ev["header"].get("error_message") or "tts start failed")
+        self.ws.settimeout(None); self.born = time.time()
         threading.Thread(target=self._recv, daemon=True).start()
 
     def _send(self, action, payload):
@@ -94,7 +95,8 @@ class Player:
         ctypes.windll.ole32.CoInitializeEx(None, 0)
         while True:
             try:
-                with sc.default_speaker().player(samplerate=TTS_SR, channels=1, blocksize=1200) as p:
+                spk = sc.default_speaker(); logf("voicemate 播放设备", spk.name)
+                with spk.player(samplerate=TTS_SR, channels=1, blocksize=1200) as p:
                     while True:
                         g, pcm = self.q.get()
                         if g != self.gen: continue
@@ -119,7 +121,13 @@ class Core:
         self.spoken, self.speak_end = "", 0.0
         self.t_user_end, self.t_first_audio = None, None
         self.link = BrainLink(self.on_brain, lambda s: ui("status", s))
-        self.link.after_connect = lambda: self.link.send({"t": "start", "mode": "assistant", "background": ""})
+        self.backlog = []
+        def on_conn():
+            self.link.send({"t": "start", "mode": "assistant", "background": ""})
+            time.sleep(1.5)
+            for t in self.backlog: self.link.send({"t": "text", "who": "me", "text": t})
+            self.backlog = []
+        self.link.after_connect = lambda: threading.Thread(target=on_conn, daemon=True).start()
         self.asr = AliyunASR(self.key, self.on_partial, self.on_final, lambda s: ui("status", s))
 
     # ----- 听 -----
@@ -133,7 +141,8 @@ class Core:
         if len(t) < 2 or not ref: return len(t) < 2
         return sum(c in ref for c in t) / len(t) >= 0.6
 
-    def interrupt(self, why=""):
+    def interrupt(self, why="", heard=""):
+        logf("voicemate interrupt", why, "听到:", heard[:30], "cue", self.cue_id)
         if self.cue_id is not None: self.drop.add(self.cue_id)
         self.player.stop()
         if self.tts: self.tts.cancel(); self.tts = None
@@ -141,16 +150,17 @@ class Core:
 
     def on_partial(self, text):
         if not text or self.is_echo(text): return
-        if self.player.playing or self.tts: self.interrupt("你一开口我就停")
+        if self.player.playing or self.tts: self.interrupt("你一开口我就停", text)
         self.ui("partial", text)
 
     def on_final(self, text):
         text = text.strip()
         if not text or self.is_echo(text): return
-        if self.player.playing or self.tts: self.interrupt("")
+        if self.player.playing or self.tts: self.interrupt("", text)
         self.t_user_end, self.t_first_audio = time.time(), None
         self.ui("me", text)
-        self.link.send({"t": "text", "who": "me", "text": text})
+        if not self.link.send({"t": "text", "who": "me", "text": text}):
+            self.backlog.append(text); self.ui("status", "还在连大脑，这句话连上后马上回答"); return
         self._preopen()
 
     def _preopen(self):
@@ -167,6 +177,7 @@ class Core:
     # ----- 说 -----
     def on_brain(self, m):
         t = m.get("t")
+        if t in ("cue_start", "cue_end"): logf("voicemate", t, m.get("id"), "dropped" if m.get("id") in self.drop else "")
         if t == "cue_start":
             self.cue_id, self.reply = m["id"], ""
             self.player.stop(); gen = self.player.gen
@@ -174,7 +185,7 @@ class Core:
                 if getattr(self, "pre", None) is not None: break
                 time.sleep(0.01)
             pre, self.pre = getattr(self, "pre", None), None
-            if pre and not pre[0].dead:
+            if pre and not pre[0].dead and time.time() - pre[0].born < 8:
                 self.tts = pre[0]; pre[1]["g"] = gen
             else:
                 try:
@@ -189,8 +200,13 @@ class Core:
             if self.tts: self.tts.finish(); self.tts = None
             self.speak_end = time.time() + 2
             self.ui("reply_done", self.reply)
+        elif t in ("confirm", "card_done"): self.ui(t, m)
+        elif t == "actlog": self.ui("actlog", m.get("items") or [])
         elif t == "status": self.ui("status", m["msg"])
         elif t == "err": self.ui("status", "出错：" + m["msg"])
+
+    def act(self, aid, ok):
+        self.link.send({"t": "act", "id": aid, "ok": ok})
 
     def _first_audio(self):
         if self.t_user_end and self.t_first_audio is None:
@@ -212,16 +228,29 @@ class App:
         if DRY: r.withdraw()
         r.title("语音助理 小安（voicemate）"); r.attributes("-topmost", True)
         s = r.winfo_fpixels("1i") / 96.0
-        r.geometry("%dx%d+60+60" % (int(560 * s), int(520 * s))); r.configure(bg="#f7f9fc")
+        r.geometry("%dx%d+60+60" % (int(560 * s), int(640 * s))); r.configure(bg="#f7f9fc")
         self.listening = True
         self.save = tk.BooleanVar(value=True)
         bar = tk.Frame(r, bg="#f7f9fc"); bar.pack(fill="x", padx=8, pady=6)
         self.btn = tk.Button(bar, text="⏸ 暂停聆听", command=self.toggle, width=10); self.btn.pack(side="left")
         tk.Button(bar, text="■ 别说了", command=lambda: self.core.interrupt("已停"), width=8).pack(side="left", padx=4)
         tk.Checkbutton(bar, text="保存文字记录", variable=self.save, bg="#f7f9fc").pack(side="left", padx=6)
+        tk.Button(bar, text="动作记录", command=self.show_log, width=8).pack(side="right")
+        self.actlog, self.card_id = [], None
         self.big = tk.Label(r, text="直接说话就行，比如“今天有什么要我拍板的？”", font=("Microsoft YaHei", 15, "bold"),
                             fg="#1a2b4c", bg="#eaf1fb", justify="left", anchor="nw", wraplength=int(520 * s), padx=10, pady=8)
         self.big.pack(fill="x", padx=8)
+        self.card = tk.Frame(r, bg="#fff4d6", highlightthickness=2, highlightbackground="#e0a800")
+        self.card_head = tk.Label(self.card, font=("Microsoft YaHei", 11, "bold"), bg="#fff4d6", fg="#7a4b00", anchor="w", justify="left", wraplength=int(520 * s))
+        self.card_head.pack(fill="x", padx=8, pady=(6, 2))
+        self.card_body = tk.Text(self.card, font=("Microsoft YaHei", 10), height=5, wrap="word", relief="flat", bg="#fffaf0")
+        self.card_body.pack(fill="x", padx=8)
+        cb = tk.Frame(self.card, bg="#fff4d6"); cb.pack(fill="x", padx=8, pady=6)
+        self.card_ok = tk.Button(cb, text="✔ 确认执行", width=12, bg="#2e7d32", fg="white", command=lambda: self.card_click(True))
+        self.card_ok.pack(side="left")
+        tk.Button(cb, text="✖ 取消", width=8, command=lambda: self.card_click(False)).pack(side="left", padx=6)
+        self.card_hint = tk.Label(cb, bg="#fff4d6", fg="#7a4b00", font=("Microsoft YaHei", 9), anchor="w"); self.card_hint.pack(side="left", padx=4)
+        self.card_after = self.big
         self.txt = tk.Text(r, font=("Microsoft YaHei", 11), wrap="word", relief="flat"); self.txt.pack(fill="both", expand=True, padx=8, pady=6)
         self.txt.tag_config("me", foreground="#555"); self.txt.tag_config("bot", foreground="#1f4e9c"); self.txt.tag_config("partial", foreground="#aab")
         foot = tk.Frame(r, bg="#f7f9fc"); foot.pack(side="bottom", fill="x", padx=8, pady=(0, 6))
@@ -261,12 +290,60 @@ class App:
                     self.txt.insert("end", "我：" + p + "\n", "partial"); self.txt.see("end")
                 elif k == "me": self.line("me", p)
                 elif k == "reply": self.big.config(text=p)
-                elif k == "reply_done": self.line("bot", p)
+                elif k == "reply_done": self.line("bot", p.strip())
                 elif k == "interrupt" and p: self.big.config(text="（" + p + "）")
+                elif k == "confirm": self.show_card(p)
+                elif k == "card_done": self.card_done(p)
+                elif k == "actlog": self.actlog = p; self.fill_log()
                 elif k == "latency": self.lat = "上一句：你说完→我开口 %.1f 秒" % p; self.status.config(text=self.lat)
         except queue.Empty:
             pass
         self.root.after(40, self.poll)
+
+    def show_card(self, m):
+        self.card_id = m["id"]
+        self.card_head.config(text="要执行：%s → %s%s" % (m["title"], m["target"], "　（插队）" if m.get("steer") else ""))
+        self.card_body.config(state="normal"); self.card_body.delete("1.0", "end"); self.card_body.insert("1.0", m["text"]); self.card_body.config(state="disabled")
+        if m.get("red"):
+            self.card.config(highlightbackground="#c62828", bg="#fde7e7")
+            self.card_hint.config(text="红线动作：只能点按钮确认，语音确认无效", fg="#c62828")
+        else:
+            self.card.config(highlightbackground="#e0a800", bg="#fff4d6")
+            self.card_hint.config(text="也可以说“确认 / 对 / 发吧”；说“算了”取消", fg="#7a4b00")
+        self.card_ok.config(state="normal")
+        self.card.pack(fill="x", padx=8, pady=(6, 0), after=self.big)
+        try:
+            if not DRY: self.root.deiconify(); self.root.lift()
+        except Exception: pass
+
+    def card_click(self, ok):
+        if self.card_id:
+            self.card_ok.config(state="disabled"); self.core.act(self.card_id, ok)
+
+    def card_done(self, m):
+        if m.get("id") != self.card_id: return
+        self.card_head.config(text=self.card_head.cget("text") + "　—— " + (m.get("result") or ""))
+        self.card_id = None; self.card_ok.config(state="disabled")
+        self.root.after(2500, lambda: self.card_id is None and self.card.pack_forget())
+
+    def show_log(self):
+        tk = self.tk
+        if getattr(self, "logwin", None) and self.logwin.winfo_exists():
+            self.logwin.lift()
+        else:
+            self.logwin = w = tk.Toplevel(self.root); w.title("小安执行过的动作"); w.attributes("-topmost", True)
+            self.logtxt = tk.Text(w, font=("Microsoft YaHei", 10), wrap="word", width=70, height=24); self.logtxt.pack(fill="both", expand=True)
+        self.core.link.send({"t": "actlog"}); self.fill_log()
+
+    def fill_log(self):
+        if not (getattr(self, "logwin", None) and self.logwin.winfo_exists()): return
+        t = self.logtxt; t.config(state="normal"); t.delete("1.0", "end")
+        for i in reversed(self.actlog):
+            t.insert("end", "%s　%s　%s → %s（%s确认）\n  听到：%s\n  内容：%s\n  结果：%s\n\n" % (
+                i.get("bj", ""), "【红线】" if i.get("red") else "", i.get("title", ""), i.get("target", ""), i.get("by", ""),
+                i.get("heard", ""), i.get("text", "").replace("\n", " ")[:300], i.get("result", "")))
+        if not self.actlog: t.insert("end", "还没有执行过动作。")
+        t.config(state="disabled")
 
     def quit(self):
         try: self.stop_cap.set(); self.core.close()
@@ -307,6 +384,8 @@ if __name__ == "__main__":
         app = App()
         if DRY:
             def done():
+                app.show_card({"id": "x", "title": "发消息", "target": "测试", "text": "（老板语音指示）测试", "red": True})
+                app.card_done({"id": "x", "result": "已执行"}); app.show_log(); app.fill_log()
                 logf("voicemate dry", "OK 界面已建好，大脑" + ("在线" if app.core.link.connected.is_set() else "未连上"), "状态:", app.status.cget("text")[:60])
                 app.quit()
             app.root.after(20000, done)

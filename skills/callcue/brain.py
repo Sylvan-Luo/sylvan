@@ -133,6 +133,7 @@ class Call:
         if mode == "assistant" and assistant:      # voicemate：老板的语音助理
             self.model = cfg.get("assistant_model", model)
             self.system = assistant.system_prompt()
+            self.agent = assistant.Agent(self)
         elif mode == "mock":                    # 模拟面试官：background = JD 文字（或预置 JD 名）
             jd = mock.read_jd(cfg, background.strip()) or background
             self.model = cfg.get("mock_model", model)
@@ -158,6 +159,7 @@ class Call:
         self.paused = False
         self.cue_id = 0
         self.proc = None
+        self.ask_lock = asyncio.Lock()
 
     async def ensure(self):
         if self.proc and self.proc.returncode is None:
@@ -168,7 +170,7 @@ class Call:
             "--include-partial-messages", "--verbose", "--model", self.model, "--tools", "",
             "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
             "--disable-slash-commands", "--system-prompt", self.system,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=open(D / "claude.err", "ab"),
             cwd=str(work), env=clean_env(), limit=4 * 1024 * 1024)
         log("claude started", self.proc.pid, self.model)
 
@@ -205,7 +207,7 @@ class Call:
                 lines, self.pending = self.pending, []
                 if self.mode == "assistant":
                     self.again = False
-                    if lines: await self._ask("【老板说】" + "".join(lines))
+                    if lines: await self.agent.on_user("".join(lines))
                     continue
                 if self.mode == "mock":
                     if not self.req:
@@ -245,7 +247,18 @@ class Call:
             self.kick()
 
     async def _ask(self, msg, silent=False):
+        async with self.ask_lock:
+            try:
+                return await self._ask1(msg, silent)
+            except RuntimeError as e:          # claude 进程偶尔意外退出：重开一次再问
+                if "退出" not in str(e): raise
+                log("claude exited, retry once", getattr(self.proc, "returncode", None))
+                self.proc = None
+                return await self._ask1(msg, silent)
+
+    async def _ask1(self, msg, silent=False):
         await self.ensure()
+        full, sent = "", 0
         self.cue_id += 1; cid = self.cue_id
         t0 = time.time(); first = None
         self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": msg}}, ensure_ascii=False) + "\n").encode())
@@ -263,6 +276,11 @@ class Call:
             if ev.get("type") == "stream_event":
                 d = ev.get("event", {})
                 if not silent and d.get("type") == "content_block_delta" and d.get("delta", {}).get("type") == "text_delta":
+                    full += d["delta"]["text"]
+                    if self.mode == "assistant":         # 语音助理：##ACT 动作行不念
+                        sp = assistant.Agent.speakable(full); piece = sp[sent:]; sent = len(sp)
+                        if not piece: continue
+                        d = {"delta": {"text": piece}}
                     if first is None:
                         first = time.time() - t0
                     await self.send({"t": "cue_delta", "id": cid, "d": d["delta"]["text"]})
@@ -274,7 +292,7 @@ class Call:
                     await self.send({"t": "err", "msg": str(ev.get("result"))[:200]})
                 await self.send({"t": "cue_end", "id": cid, "first_ms": int((first or 0) * 1000),
                                  "total_ms": int((time.time() - t0) * 1000)})
-                return
+                return full
 
     def close(self):
         if self.proc and self.proc.returncode is None:
@@ -346,6 +364,10 @@ class Brain:
                 elif t in ("turn", "report") and call:   # 等前面排队的识别做完，回答才完整
                     req = ("【候选人回答完毕】请按流程点评，并继续。", "say") if t == "turn" else ("【结束面试】本场实际时长约 %s 分钟。请输出点评报告。" % m.get("minutes", "?"), "report")
                     self.asr.submit(None, lambda text, ms, c=call, r=req: loop.call_soon_threadsafe(c.request, *r))
+                elif t == "act" and call and getattr(call, "agent", None):      # 语音助理：确认卡上的按钮
+                    loop.create_task(call.agent.on_click(m.get("id"), bool(m.get("ok"))))
+                elif t == "actlog":
+                    await send({"t": "actlog", "items": assistant.actlog_items(30) if assistant else []})
                 elif t == "again" and call:
                     call.regen()
                 elif t == "pause" and call:

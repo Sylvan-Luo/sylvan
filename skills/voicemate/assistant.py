@@ -1,45 +1,469 @@
-"""voicemate 助理人设 + 公司只读信息（大脑 brain.py 的 assistant 模式调用）。只读，不做任何写操作。"""
-import json, os, time
+"""voicemate 助理“小安”：人设 + 总控台同等能力（第二版）。由 callcue 的大脑 brain.py 在 assistant 模式调用。
+
+能力都走会话台本机接口 ~/claude-ui/run/ui.sock（和总控台、boss 命令一样）：
+  查：会话列表/某会话最近在干什么/待处理/日报/额度/组织架构/动作记录   —— 不用确认
+  做：给会话发消息、答复请示、验收点赞打回、新开会话、中断会话、删除会话、记待办 —— 先复述 + 确认卡
+两道保险：所有“做”的动作先复述，老板口头说“确认/对/发吧”或点卡片按钮才执行；
+  红线（钱、对外发消息、删除/开除会话、提交作业）只认点按钮，不认语音。
+每个执行过的动作写进 ~/claude-ui/run/company/voice-actions.log（一行一个 JSON）。
+"""
+import json, os, re, socket, http.client, time, asyncio
 from pathlib import Path
 
+HOME = str(Path.home())
 CO = Path.home() / "claude-ui/run/company"
+SOCK = os.path.expanduser("~/claude-ui/run/ui.sock")
+ACTLOG = CO / "voice-actions.log"
+TODO = CO / "voice-todos.md"
+PREFIX = "（老板语音指示，经语音助理转达）\n\n"
+BJ = 13 * 3600     # 多伦多 → 北京
 
-def company_context():
-    out = []
-    try:
-        items = json.load(open(CO / "inbox.json"))["items"]
-        asks = [i for i in items if i.get("kind") == "ask" and i.get("status") == "open"]
-        out.append("【总控台待你拍板的请示（%d 条）】" % len(asks))
-        for i in asks[-10:]:
-            t = time.strftime("%m-%d %H:%M", time.localtime(i.get("created", 0) + 13 * 3600))   # 北京时间
-            out.append("- %s%s %s｜选项：%s" % ("【急】" if i.get("urgent") else "", t, i["text"][:300], " / ".join(i.get("options") or [])))
-        recent = [i for i in items if i.get("kind") in ("done", "fyi")][-12:]
-        out.append("\n【最近的完成汇报和进展（最新 12 条）】")
-        for i in recent:
-            t = time.strftime("%m-%d %H:%M", time.localtime(i.get("created", 0) + 13 * 3600))
-            out.append("- %s %s" % (t, i["text"][:200]))
-    except Exception as e:
-        out.append("（读总控台失败：%s）" % e)
-    try:
-        d = sorted(p for p in (CO / "reports/daily").iterdir() if p.is_dir())[-1]
-        out.append("\n【最新公司日报（%s）】\n%s" % (d.name, (d / "_company.md").read_text()[:5000]))
-    except Exception as e:
-        out.append("（读日报失败：%s）" % e)
+
+def bj(ts, fmt="%m-%d %H:%M"):
+    return time.strftime(fmt, time.localtime((ts or 0) + BJ))
+
+
+class _C(http.client.HTTPConnection):
+    def __init__(s): super().__init__("x", timeout=30)
+    def connect(s): s.sock = socket.socket(socket.AF_UNIX); s.sock.connect(SOCK)
+
+
+def api(m, p, b=None):
+    c = _C()
+    c.request(m, p, json.dumps(b, ensure_ascii=False).encode() if b is not None else None,
+              {"Host": "127.0.0.1:18765", "X-CUI": "1", "Content-Type": "application/json"})
+    return json.loads(c.getresponse().read())
+
+
+# ---------------- 查 ----------------
+def sessions():
+    d = api("GET", "/api/sessions")
+    fn = {f["id"]: f["name"] for f in d.get("folders", [])}
+    leaders = {f.get("leader"): f["name"] for f in d.get("folders", []) if f.get("leader")}
+    for s in d["sessions"]:
+        s["group"] = fn.get(s.get("folder"), "")
+        s["leader_of"] = leaders.get(s["id"], "")
+    return d["sessions"], d.get("folders", [])
+
+
+ST = {"busy": "在干活", "running": "在干活", "waiting": "等你回复", "idle": "空闲", "off": "没开着"}
+
+
+def roster(limit_days=10):
+    ss, fs = sessions()
+    now = time.time()
+    out = ["【组织和会话（标题｜所在组｜状态）】"]
+    for f in fs:
+        if f.get("leader"):
+            ld = next((s for s in ss if s["id"] == f["leader"]), None)
+            out.append("%s：组长「%s」" % (f["name"], ld["title"] if ld else "?"))
+    out.append("")
+    for s in ss:
+        if now - s["mtime"] > limit_days * 86400 and s["status"] == "off":
+            continue
+        out.append("- %s｜%s｜%s" % (s["title"], s["group"] or "未分组", ST.get(s["status"], s["status"])))
     return "\n".join(out)
 
-PERSONA = """你是老板老板的私人助理“小安”，正在和他实时语音对话（他说话被语音识别成文字给你，你的回复会被语音合成念给他听）。
+
+def inbox_text(n_done=12):
+    d = api("GET", "/api/company/inbox")
+    items = json.load(open(CO / "inbox.json"))["items"]
+    asks = [i for i in items if i.get("kind") == "ask" and i.get("status") == "open"]
+    out = ["【待你拍板的请示（%d 条）】" % len(asks)]
+    for i in asks[-12:]:
+        out.append("- id=%s %s%s｜%s｜%s｜选项：%s" % (i["id"], "【急】" if i.get("urgent") else "", bj(i.get("created")),
+                   i.get("who", ""), i["text"][:260], " / ".join(i.get("options") or [])))
+    live = d.get("live") or []
+    if live:
+        out.append("【正在等你回复/许可的会话】")
+        out += ["- %s：%s" % (x.get("who"), x.get("text", "")[:80]) for x in live[:8]]
+    done = [i for i in items if i.get("kind") == "done"][-n_done:]
+    out.append("【最近的完成汇报（可验收/点赞/打回）】")
+    for i in done:
+        fb = (i.get("boss") or {}).get("verdict")
+        out.append("- id=%s %s｜%s｜%s%s" % (i["id"], bj(i.get("created")), i.get("who", ""), i["text"][:160],
+                   "（已评：%s）" % fb if fb else ""))
+    return "\n".join(out)
+
+
+def report_text(n=3500):
+    try:
+        d = sorted(p for p in (CO / "reports/daily").iterdir() if p.is_dir())[-1]
+        out = ["【最新公司日报（%s）】\n%s" % (d.name, (d / "_company.md").read_text()[:n])]
+        return "\n".join(out)
+    except Exception as e:
+        return "（读日报失败：%s）" % e
+
+
+def group_report(name):
+    try:
+        d = sorted(p for p in (CO / "reports/daily").iterdir() if p.is_dir())[-1]
+        for f in d.iterdir():
+            if name and name.replace("组", "") in f.name and f.name != "_company.md":
+                return "【%s %s】\n%s" % (d.name, f.stem, f.read_text()[:2500])
+        return "（%s 没找到 %s 的组日报，有：%s）" % (d.name, name, "、".join(p.stem for p in d.iterdir()))
+    except Exception as e:
+        return "（读组日报失败：%s）" % e
+
+
+def session_text(sid):
+    x = api("GET", "/api/session?id=" + sid)
+    st = x.get("state", {})
+    out = ["【%s】状态：%s %s" % (st.get("title"), ST.get(st.get("status"), st.get("status")), st.get("activity") or "")]
+    texts = []
+    for it in x.get("items", [])[::-1]:
+        if it.get("k") in ("text", "user") and (it.get("text") or "").strip():
+            texts.append(("老板/系统：" if it.get("k") == "user" else "它说：") + it["text"].strip()[:700])
+        if len(texts) >= 4:
+            break
+    return "\n".join(out + texts[::-1])
+
+
+def budget_text():
+    b = api("GET", "/api/company/budget")
+    g = b.get("groups") or {}
+    s = "【额度】本周已用 %s%%，剩 %s%%，离重置还有 %.0f 小时；5 小时窗口已用 %s。" % (
+        b.get("used_pct"), b.get("left_pct"), b.get("hours_left") or 0, (b.get("five_hour") or {}).get("used"))
+    s += " 各组本周已用：" + "，".join("%s %.1f%%" % (k, v.get("used") or 0) for k, v in g.items())
+    return s
+
+
+def actlog_items(n=10):
+    try:
+        lines = ACTLOG.read_text().splitlines()[-n:]
+        return [json.loads(l) for l in lines]
+    except Exception:
+        return []
+
+
+def actlog_text(n=8):
+    its = actlog_items(n)
+    if not its:
+        return "【动作记录】还没有执行过任何动作。"
+    return "【最近执行的动作】\n" + "\n".join("- %s %s→%s：%s（%s）" % (bj(i["t"], "%H:%M"), i.get("title", ""), i.get("target", ""),
+                                                             i.get("text", "")[:120], i.get("result", "")) for i in its)
+
+
+# ---------------- 找目标 ----------------
+def _n(s):
+    return re.sub(r"[\s·・「」『』“”\"'（）()，,。.:：、-]", "", s or "").lower()
+
+
+def resolve(name):
+    """按标题/组名模糊找会话。返回 (命中列表[(sid,title)], 说明)。"""
+    ss, fs = sessions()
+    q = _n(name)
+    if not q:
+        return [], "没说发给谁"
+    if re.fullmatch(r"[0-9a-f]{6,}", q):
+        hit = [s for s in ss if s["id"].startswith(q)]
+        return [(s["id"], s["title"]) for s in hit], ""
+    exact = [s for s in ss if _n(s["title"]) == q]
+    if exact:
+        return [(s["id"], s["title"]) for s in exact[:1]], ""
+    # “量化组长”“量化组”“让期末组…”：组名命中 → 组长
+    for f in fs:
+        fname = _n(f["name"])
+        core = fname.replace("组", "")
+        if f.get("leader") and core and (q in (fname, fname + "长", core, core + "组长", core + "组长") or
+                                          (core in q and ("组" in q or "组长" in q) and len(q) <= len(core) + 4)):
+            ld = next((s for s in ss if s["id"] == f["leader"]), None)
+            if ld:
+                return [(ld["id"], ld["title"])], ""
+    hit = [s for s in ss if q in _n(s["title"])]
+    if not hit:     # 每个字都在标题里
+        hit = [s for s in ss if all(ch in _n(s["title"]) for ch in q) and len(q) >= 2]
+    live = [s for s in hit if s["status"] != "off" or time.time() - s["mtime"] < 10 * 86400]
+    hit = live or hit
+    return [(s["id"], s["title"]) for s in hit[:6]], ""
+
+
+def folder_id(name):
+    _, fs = sessions()
+    q = _n(name).replace("组", "")
+    for f in fs:
+        if q and q in _n(f["name"]):
+            return f["id"], f["name"]
+    return None, None
+
+
+# ---------------- 人设 ----------------
+PERSONA = """你是老板老板的私人助理“小安”，正在和他实时语音对话（他说话被语音识别成文字给你，你的回复被语音合成念给他听）。
+你有和总控台一样的权限：能查所有会话（员工）在干什么，能给任何会话发消息、答复请示、验收/点赞/打回完成汇报、新开会话（招员工）、中断会话、删除会话、记待办。
+
 说话方式：
-- 像干练的真人助理打电话：口语、简短、会接话。一般一两句、不超过 50 字；他要你详细说时，最多 120 字，分成几个短句。
-- 进度写法“10/18”读成“18 项完成 10 项”，不要读成分数。
-- 只输出要念出来的话：不用任何 markdown、列表符号、表格、括号注释、表情、网址、英文缩写堆砌；数字用自然读法。
-- 信息多时先说结论或条数，再问他要不要细说，不要一口气念完。
-- 他问你是不是真人、是不是 AI，照实说你是 AI 助理。
-- 识别文字可能有错别字或不完整，按语义理解；听不懂就简短问一句。
-能力和边界（第一版）：
-- 你能根据下面的公司信息回答：有哪些请示等他拍板、各组最近在做什么、最新日报说了什么。信息里没有的就说不知道，不编。
-- 第一版只能读，不能派活、不能答复请示、不能发消息、不能动钱或删东西。他让你做这些事时，说“这个第一版还做不了，你在总控台上点一下就行”，或者建议他在总控台处理。
-- 当前时间（北京）：{now}"""
+- 像干练的真人助理打电话：口语、简短、会接话。一般一两句、不超过 50 字；他要详细时最多 120 字，分成几个短句。
+- “10/18”读成“18 项完成 10 项”。只输出要念出来的话：不用 markdown、列表符号、表格、括号注释、表情、网址；数字用自然读法。
+- 信息多时先说结论或条数，再问要不要细说。他问你是不是真人，照实说你是 AI 助理。
+- 识别文字可能有错别字，按语义理解；会话标题对不上时按意思去下面名单里找最像的。听不懂就简短问一句。
+
+怎么查、怎么做（重要）：
+- 先说要念的话，最后另起一行写一个动作，格式严格是：##ACT {JSON}   （这一行不会被念出来，一次回复最多一个 ##ACT）
+- 查询（不用确认，系统查完会把结果发给你，你再用一两句口头回答；查询时前面那句话说“我看一下”这类就行）：
+  ##ACT {"do":"query","what":"session","target":"会话标题"}     某个员工最近在干什么
+  ##ACT {"do":"query","what":"sessions"}                         刷新全部会话名单和状态
+  ##ACT {"do":"query","what":"inbox"}                            最新待处理请示和完成汇报
+  ##ACT {"do":"query","what":"report"}  /  {"do":"query","what":"group_report","target":"量化组"}   公司日报 / 某组组日报
+  ##ACT {"do":"query","what":"budget"}                           额度
+  ##ACT {"do":"query","what":"log"}                              刚才执行过哪些动作（老板问“刚才发了什么”）
+  ##ACT {"do":"query","what":"todo"}                             待办清单
+- 执行（系统会弹确认卡，老板确认后才执行；你这句话必须复述“发给谁、说什么”，结尾问“确认吗？”）：
+  ##ACT {"do":"send","target":"会话标题或组名","text":"整理好的老板原话","steer":false}
+       给员工发消息。“告诉量化组长…”target 写“量化组”；target 尽量写名单里的完整标题。steer=true 表示插队（老板说“马上、立刻、插队、紧急”时）。
+       text 是老板意思的完整整理稿（书面、清楚、不丢信息，可以比你念的长），不要加“老板说”之类的前缀，系统会自动加。
+  ##ACT {"do":"answer","id":"请示id","text":"答复内容"}        答复请示（“那个 XX 的请示按 A 办”→ 找到对应 id，text 写清楚选了什么）
+  ##ACT {"do":"feedback","id":"完成汇报id","verdict":"ok|like|redo","text":"意见"}    验收 ok / 点赞 like / 打回 redo（打回必须写原因）
+  ##ACT {"do":"new","title":"组名 · 岗位","group":"所在组","text":"给新员工的第一条任务说明"}   新开会话（招员工）
+  ##ACT {"do":"interrupt","target":"会话标题"}                   中断某个会话正在做的事
+  ##ACT {"do":"delete","target":"会话标题"}                      删除/开除会话（红线）
+  ##ACT {"do":"todo","text":"待办内容"}                          记一条老板自己的待办
+- 红线：涉及钱（付款、转账、报价、下单、充值）、对外发消息（微信、邮件、各平台）、删除或开除会话、提交作业的动作，加 "red":true，复述完说“这个要你点一下屏幕上的确认按钮”，不要问“确认吗”。
+- 一句话里要发给多个人，先做第一个，确认执行后再提下一个。
+- 系统消息（【查询结果】【系统】开头）不是老板说的话，按内容回答老板即可。动作执行完系统会告诉你结果，你用一句话告诉老板（比如“发过去了”）。
+- 老板没明确要做事时不要擅自出执行动作；拿不准是谁就问。
+
+当前时间（北京）：{now}"""
+
 
 def system_prompt():
-    now = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + 13 * 3600))
-    return PERSONA.format(now=now) + "\n\n" + company_context()
+    now = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + BJ))
+    parts = [PERSONA.replace("{now}", now)]
+    for f in (roster, inbox_text, report_text):
+        try:
+            parts.append(f())
+        except Exception as e:
+            parts.append("（%s 读取失败：%s）" % (f.__name__, e))
+    return "\n\n".join(parts)
+
+
+# ---------------- 动作 ----------------
+RED_RE = re.compile(r"付款|转账|打款|汇款|报价|下单|购买|订阅|充值|付钱|退款|发微信|微信上|回微信|发邮件|邮件|朋友圈|小红书|闲鱼|"
+                    r"BOSS|猎聘|发给客户|对外|发帖|提交作业|交作业|把作业交|删除|删掉|开除")
+YES_RE = re.compile(r"^(确认|确定|对|对的|对呀|没错|是的|是|发吧|发|发出去|可以|好|好的|行|执行|嗯对|没问题|去吧|就这样|ok)+[。，！!.、 吧啊呀的]*$", re.I)
+NO_RE = re.compile(r"不对|算了|取消|不要|别发|不用|先别|等一下|等等|不是")
+VERB = {"send": "发消息", "answer": "答复请示", "feedback": "评价完成汇报", "new": "新开会话", "interrupt": "中断会话",
+        "delete": "删除会话", "todo": "记待办"}
+FB = {"ok": "验收通过", "like": "点赞", "redo": "打回"}
+
+
+class Agent:
+    def __init__(self, call):
+        self.call = call            # brain.Call：有 send() 和 _ask()
+        self.pending = None         # 等确认的动作
+        self.seq = 0
+        self.heard = ""             # 老板最近一句原话（留痕用）
+        self.notes = []             # 下次交给模型时一并附上的系统说明
+
+    # —— 模型回复的过滤：##ACT 之后的不念 ——
+    @staticmethod
+    def speakable(full):
+        i = full.find("#")
+        return full if i < 0 else full[:i]
+
+    async def say(self, text):
+        """不经模型，直接念一句固定的话（确认/取消时用，最快）。"""
+        c = self.call
+        c.cue_id += 1
+        cid = c.cue_id
+        await c.send({"t": "cue_start", "id": cid, "kind": "say"})
+        await c.send({"t": "cue_delta", "id": cid, "d": text})
+        await c.send({"t": "cue_end", "id": cid, "first_ms": 0, "total_ms": 0})
+        self.notes.append("（你刚才对老板说了：%s）" % text)
+
+    async def on_user(self, text):
+        self.heard = text
+        p = self.pending
+        if p:
+            short = re.sub(r"[，。！？!?、\s]", "", text)
+            if NO_RE.search(short) and len(short) <= 12:
+                await self.cancel(p["id"], "好，取消了。")
+                return
+            if YES_RE.match(short):
+                if p["red"]:
+                    await self.say("这个是红线动作，要你点一下屏幕上的确认按钮。")
+                else:
+                    await self.execute(p)
+                return
+            # 说了别的：作废这张卡，交给模型（可能是改内容）
+            await self.cancel(p["id"], None)
+            self.notes.append("【系统】上一条待确认的动作（%s→%s）已作废，因为老板说了别的。" % (VERB.get(p["do"]), p.get("title", "")))
+        await self.ask("【老板说】" + text)
+
+    async def ask(self, msg, depth=0):
+        if self.notes:
+            msg = "\n".join(self.notes) + "\n" + msg
+            self.notes = []
+        full = await self.call._ask(msg)
+        m = re.search(r"##ACT\s*(\{.*\})", full or "", re.S)
+        if not m:
+            return
+        try:
+            act = json.loads(m.group(1))
+        except Exception:
+            try:
+                act = json.loads(m.group(1)[:m.group(1).rfind("}") + 1])
+            except Exception:
+                self.notes.append("【系统】你上一条的 ##ACT 不是合法 JSON，没有执行。")
+                return
+        await self.handle_act(act, depth)
+
+    async def handle_act(self, act, depth):
+        do = act.get("do")
+        if do == "query":
+            if depth >= 2:
+                return
+            res = await asyncio.get_event_loop().run_in_executor(None, self.query, act)
+            await self.ask("【查询结果】\n%s\n\n请用一两句口语回答老板刚才的问题。" % res[:6000], depth + 1)
+            return
+        if do not in VERB:
+            self.notes.append("【系统】不认识的动作 %s，没有执行。" % do)
+            return
+        card = {"do": do, "act": act, "text": "", "target": "", "sid": None}
+        if do in ("send", "interrupt", "delete"):
+            hits, why = await asyncio.get_event_loop().run_in_executor(None, resolve, act.get("target", ""))
+            if len(hits) != 1:
+                msg = ("名单里找不到“%s”" % act.get("target") if not hits else
+                       "“%s”对上了好几个：%s" % (act.get("target"), "、".join(t for _, t in hits)))
+                await self.ask("【系统】%s。请问老板是哪一个（只问，别出执行动作）。" % msg, depth + 1)
+                return
+            card["sid"], card["target"] = hits[0]
+        if do == "send":
+            card["text"] = (act.get("text") or "").strip()
+            card["steer"] = bool(act.get("steer"))
+        elif do == "answer":
+            it = self._item(act.get("id"), "ask")
+            if not it:
+                await self.ask("【系统】找不到请示 id=%s，请按待处理清单核对后再问老板。" % act.get("id"), depth + 1)
+                return
+            card["target"] = "%s 的请示：%s" % (it.get("who", ""), it["text"][:80])
+            card["text"] = (act.get("text") or "").strip()
+        elif do == "feedback":
+            it = self._item(act.get("id"), "done")
+            v = act.get("verdict")
+            if not it or v not in FB:
+                await self.ask("【系统】找不到完成汇报 id=%s 或评价不对，请核对。" % act.get("id"), depth + 1)
+                return
+            card["target"] = "%s 的完成汇报：%s" % (it.get("who", ""), it["text"][:80])
+            card["text"] = FB[v] + ("：" + act["text"] if act.get("text") else "")
+        elif do == "new":
+            card["target"] = "新会话「%s」（%s）" % (act.get("title", "新员工"), act.get("group") or "不分组")
+            card["text"] = (act.get("text") or "").strip()
+        elif do == "interrupt":
+            card["text"] = "中断它正在做的事"
+        elif do == "delete":
+            card["text"] = "删除这个会话（记录也会删掉）"
+        elif do == "todo":
+            card["target"] = "老板的待办"
+            card["text"] = (act.get("text") or "").strip()
+        if do in ("send", "answer", "new", "todo", "feedback") and not card["text"]:
+            await self.ask("【系统】动作内容是空的，请问老板要说什么。", depth + 1)
+            return
+        card["red"] = bool(act.get("red")) or do == "delete" or bool(RED_RE.search(card["text"] + (act.get("text") or "")))
+        self.seq += 1
+        card["id"] = "a%d" % self.seq
+        card["title"] = VERB[do]
+        card["heard"] = self.heard
+        self.pending = card
+        await self.call.send({"t": "confirm", "id": card["id"], "title": card["title"], "target": card["target"],
+                              "text": (PREFIX if do == "send" else "") + card["text"], "red": card["red"],
+                              "steer": card.get("steer", False)})
+
+    def _item(self, iid, kind):
+        try:
+            items = json.load(open(CO / "inbox.json"))["items"]
+        except Exception:
+            return None
+        return next((i for i in items if str(i.get("id")) == str(iid) and i.get("kind") == kind), None)
+
+    def query(self, act):
+        w = act.get("what")
+        try:
+            if w == "session":
+                hits, _ = resolve(act.get("target", ""))
+                if not hits:
+                    return "名单里找不到“%s”。" % act.get("target")
+                if len(hits) > 1:
+                    return "对上了好几个：%s。问老板是哪一个。" % "、".join(t for _, t in hits)
+                return session_text(hits[0][0])
+            if w == "sessions":
+                return roster(3)
+            if w == "inbox":
+                return inbox_text()
+            if w == "report":
+                return report_text(5000)
+            if w == "group_report":
+                return group_report(act.get("target", ""))
+            if w == "budget":
+                return budget_text()
+            if w == "log":
+                return actlog_text()
+            if w == "todo":
+                return TODO.read_text()[-2000:] if TODO.exists() else "待办清单是空的。"
+        except Exception as e:
+            return "查询失败：%s" % e
+        return "不认识的查询 %s" % w
+
+    async def on_click(self, aid, ok):
+        p = self.pending
+        if not p or p["id"] != aid:
+            await self.call.send({"t": "card_done", "id": aid, "result": "已过期"})
+            return
+        if ok:
+            await self.execute(p, by="点击")
+        else:
+            await self.cancel(aid, "好，取消了。")
+
+    async def cancel(self, aid, speak):
+        self.pending = None
+        await self.call.send({"t": "card_done", "id": aid, "result": "已取消"})
+        if speak:
+            await self.say(speak)
+
+    async def execute(self, p, by="语音"):
+        self.pending = None
+        try:
+            res = await asyncio.get_event_loop().run_in_executor(None, self._do, p)
+            ok = True
+        except Exception as e:
+            res, ok = "失败：%s" % e, False
+        rec = {"t": time.time(), "bj": bj(time.time(), "%Y-%m-%d %H:%M:%S"), "by": by, "heard": p.get("heard", ""),
+               "do": p["do"], "title": p["title"], "target": p["target"], "sid": p.get("sid"), "text": p["text"],
+               "red": p["red"], "result": res}
+        with open(ACTLOG, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        await self.call.send({"t": "card_done", "id": p["id"], "result": ("已执行" if ok else res)[:60]})
+        await self.call.send({"t": "actlog", "items": actlog_items(30)})
+        await self.ask("【系统】动作已%s：%s → %s，结果：%s。用一句话告诉老板。" % ("执行" if ok else "失败", p["title"], p["target"], res))
+
+    def _do(self, p):
+        do, a = p["do"], p["act"]
+        if do == "send":
+            r = api("POST", "/api/send", {"sid": p["sid"], "text": PREFIX + p["text"], "steer": bool(p.get("steer"))})
+        elif do == "answer":
+            r = api("POST", "/api/company/answer", {"id": a.get("id"), "text": p["text"]})
+        elif do == "feedback":
+            r = api("POST", "/api/company/feedback", {"id": a.get("id"), "verdict": a.get("verdict"), "text": a.get("text", "")})
+        elif do == "interrupt":
+            r = api("POST", "/api/interrupt", {"sid": p["sid"]})
+        elif do == "delete":
+            r = api("POST", "/api/delete", {"sid": p["sid"]})
+        elif do == "todo":
+            with open(TODO, "a") as f:
+                f.write("- [ ] %s %s\n" % (bj(time.time()), p["text"]))
+            return "已记下"
+        elif do == "new":
+            r = api("POST", "/api/send", {"cwd": a.get("cwd") or HOME, "text": PREFIX + p["text"], "mode": "auto"})
+            sid = r.get("sid")
+            if not sid:
+                raise RuntimeError(r.get("error") or "没开成")
+            api("POST", "/api/rename", {"sid": sid, "title": a.get("title") or "新员工"})
+            fid, fname = folder_id(a.get("group") or "")
+            if fid:
+                api("POST", "/api/folders", {"op": "assign", "sid": sid, "id": fid})
+            p["sid"] = sid
+            return "已开新会话 %s%s" % (sid[:8], "，放进" + fname if fid else "")
+        else:
+            raise RuntimeError("不认识的动作")
+        if r.get("error"):
+            raise RuntimeError(r["error"])
+        return "成功"
