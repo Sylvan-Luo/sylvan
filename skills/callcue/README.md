@@ -17,6 +17,7 @@ mini brain.py（~/.venvs/callcue，按需拉起，30 分钟没连接自己退出
 笔记本 `%LOCALAPPDATA%\callcue\config.json`（覆盖 callcue.py 里的 DEFAULT_CONF：ssh 主机、端口、silence、font、asr）。
 
 ## 模拟面试官模式（2026-12-08 草稿；2026-12-16 随 D 线一起冻结：代码保留，不再开发或推广，恢复等老板点名）
+- 2026-12-23 老板点名恢复使用：新增「导师面谈」模拟——JD 首行写 `模式：导师面谈` 就不用量化题库，改由 AI 扮演 JD 里描述的老师自然聊天、最后出《导师面谈模拟反馈》（mock.is_advisor / build_advisor_system；profile_files 加了 mock）。预置 jd/导师面谈-张文涛.md。改动前备份 brain.py.bak-20261223、mock.py.bak-20261223。
 - 窗口左上选「模拟面试官」，右边选 JD（预置在 mini ~/data/tools/callcue/jd/*.md，首行 `方向：综合` 选题组；或选“自定义”用「通话背景」里粘贴的 JD）→「▶ 开始」。
 - 面试官（claude-sonnet-5-5，config 的 mock_model）用 Windows 自带中文语音 Huihui 念题；候选人对着麦克风答，停 2.5 秒（answer_silence）或按「我答完了」/Ctrl+Alt+N 视为答完 → 一句点评 + 追问或下一题。
 - 10 分钟（mock_minutes）后答完自动收尾，或点「结束并出点评」→ 生成一页点评 HTML 存到 文档\callcue记录\模拟面试点评-时间.html 并打开（可打印成 PDF）。

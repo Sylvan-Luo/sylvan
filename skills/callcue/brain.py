@@ -18,6 +18,11 @@ import asyncio, base64, json, os, re, signal, sys, threading, time, queue
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mock
+sys.path.insert(0, os.path.expanduser("~/tools/voicemate"))
+try:
+    import assistant          # voicemate 语音助理的人设和公司只读信息
+except Exception:
+    assistant = None
 
 HOME = Path.home()
 D = HOME / ".callcue"
@@ -125,15 +130,23 @@ class Call:
         prof = read_files(cfg, "profile_files", mode)
         rules = read_files(cfg, "rules_files", mode)      # 客户沟通：client-comm 的 outsourcing.md
         self.req, self.kind = None, "say"     # 模拟面试：待发给模型的指令、本轮输出种类（say / report）
-        if mode == "mock":                    # 模拟面试官：background = JD 文字（或预置 JD 名）
+        if mode == "assistant" and assistant:      # voicemate：老板的语音助理
+            self.model = cfg.get("assistant_model", model)
+            self.system = assistant.system_prompt()
+        elif mode == "mock":                    # 模拟面试官：background = JD 文字（或预置 JD 名）
             jd = mock.read_jd(cfg, background.strip()) or background
             self.model = cfg.get("mock_model", model)
-            try:
+            if mock.is_advisor(jd):            # 导师面谈模拟：不用量化题库，按 JD 里的老师背景和问题清单扮演导师
+                self.questions = []
+                self.system = mock.build_advisor_system(jd, prof, cfg.get("mock_minutes", 10))
+                log("mock start advisor")
+            else:
+             try:
                 direction, self.questions = mock.pick_set(cfg, mock.load_bank(cfg), jd, cfg.get("mock_questions", 8))
-            except Exception as e:             # 题组文件不在时退回按分册随机
+             except Exception as e:             # 题组文件不在时退回按分册随机
                 log("pick_set fail", e); direction, self.questions = "", mock.pick(mock.load_bank(cfg), jd, 6)
-            self.system = mock.build_system(jd, self.questions, direction, cfg.get("mock_minutes", 10))
-            log("mock start", [q["title"] for q in self.questions])
+             self.system = mock.build_system(jd, self.questions, direction, cfg.get("mock_minutes", 10))
+             log("mock start", [q["title"] for q in self.questions])
         else:
           self.system = (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
                        ("\n\n【客户沟通规则（必须遵守）】\n" + rules if rules else "") +
@@ -160,6 +173,10 @@ class Call:
         log("claude started", self.proc.pid, self.model)
 
     def add(self, who, text):
+        if self.mode == "assistant":
+            if who == "me" and text.strip():
+                self.pending.append(text.strip()); self.kick()
+            return
         if self.mode == "mock":               # 模拟面试：只记下候选人的话，等客户端说“答完了”再让面试官开口
             if who == "me": self.pending.append("候选人：" + text)
             return
@@ -186,6 +203,10 @@ class Call:
                 if self.paused and not self.again and not self.req:
                     break
                 lines, self.pending = self.pending, []
+                if self.mode == "assistant":
+                    self.again = False
+                    if lines: await self._ask("【老板说】" + "".join(lines))
+                    continue
                 if self.mode == "mock":
                     if not self.req:
                         self.pending = lines; break          # 候选人还没答完，先攒着
