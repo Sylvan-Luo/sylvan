@@ -137,6 +137,7 @@ print(text)
 def read(path, limit=12000):
     """拉到 mini 临时目录，提取文字（读完即删，不留副本）。"""
     info = psj(r'''$p = Resolve-VmPath %s; $i = Get-Item -LiteralPath $p; J @{p=$i.FullName; s=$i.Length; d=[bool]$i.PSIsContainer}''' % q(path))
+    nogo(info["p"])
     if info["d"]:
         return ls(info["p"])
     if info["s"] > 200e6:
@@ -159,13 +160,30 @@ def read(path, limit=12000):
 
 def open_file(path):
     d = psj(r'''$p = Resolve-VmPath %s; if (-not (Test-Path -LiteralPath $p)) { J @{ok=$false; p=$p}; exit }
-Start-Process -FilePath $p; J @{ok=$true; p=$p}''' % q(path))
-    return ("已在笔记本上打开 " + d["p"]) if d["ok"] else ("没有这个文件：" + d["p"])
+J @{ok=$true; p=$p}''' % q(path))
+    if not d["ok"]:
+        return "没有这个文件：" + d["p"]
+    nogo(d["p"])
+    if os.path.splitext(d["p"])[1].lower() in (".exe", ".bat", ".cmd", ".ps1", ".vbs", ".msi", ".lnk", ".js", ".reg"):
+        return "这是程序或脚本（%s），我不直接运行，要的话你自己双击。" % d["p"]
+    psj("Start-Process -FilePath %s; J @{ok=$true}" % q(d["p"]))
+    return "已在笔记本上打开 " + d["p"]
 
 
 # ---------------- 操作 ----------------
 OPS = {"mkdir": "新建文件夹", "copy": "复制", "move": "移动", "rename": "重命名", "zip": "打包压缩", "unzip": "解压",
        "recycle": "移到回收站", "put": "从 mini 送到桌面", "tidy": "整理桌面"}
+# 组长 12-23：系统目录、会话台/看门狗/微信工具/ClaudeHub 的目录一律不碰（不读、不打开、不操作）
+NOGO_RE = re.compile(r"^[A-Za-z]:\\(Windows|Program Files|Program Files \(x86\)|ProgramData)(\\|$)|\\AppData(\\|$)|^[A-Za-z]:\\ClaudeHub(\\|$)|"
+                     r"ClaudeHub|ClaudeChrome|callcue|WeChat Files|xwechat_files|\\Tencent\\|^[A-Za-z]:\\?$", re.I)
+
+
+def nogo(*paths):
+    for x in paths:
+        if x and NOGO_RE.search(x):
+            raise RuntimeError("这个位置不碰（系统目录或会话台、看门狗、微信工具的目录）：%s" % x)
+
+
 SYS_RE = re.compile(r"^[A-Za-z]:\\(Windows|Program Files|Program Files \(x86\)|ProgramData)(\\|$)|\\AppData\\|^C:\\?$|^[A-Za-z]:\\?$", re.I)
 
 
@@ -198,7 +216,12 @@ J @{s=$s; t=$final; count=$cnt; sexist=$sexist; exists=$(if($final -and $op -ne 
         raise RuntimeError("找不到源文件：%s" % (d["s"] or a.get("src")))
     if op == "mkdir":
         d["s"], d["t"], d["count"] = "", d["t"] or d["s"], 0
+    nogo(d["s"], d["t"])
     red, why = False, []
+    if op in ("move", "rename"):
+        red = True; why.append("移动/改名已有文件")
+    if op == "unzip" and d.get("tdir"):
+        red = True; why.append("解压到已有文件夹，可能覆盖同名文件")
     if op == "recycle":
         red = True; why.append("删除（只进回收站）")
     if d["exists"] and op in ("copy", "move", "rename", "zip", "mkdir"):

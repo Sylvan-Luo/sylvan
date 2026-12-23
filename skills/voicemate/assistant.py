@@ -234,10 +234,19 @@ PERSONA = """你是老板老板的私人助理“小安”，正在和他实时�
   ##ACT {"do":"delete","target":"会话标题"}                      删除/开除会话（红线）
   ##ACT {"do":"todo","text":"待办内容"}                          记一条老板自己的待办
 - 红线：涉及钱（付款、转账、报价、下单、充值）、对外发消息（微信、邮件、各平台）、删除或开除会话、提交作业的动作，加 "red":true，复述完说“这个要你点一下屏幕上的确认按钮”，不要问“确认吗”。
+- 普通的给员工发消息、答复请示、记待办不是红线，不要加 red，复述完问“确认吗？”。
 - 中断会话、新开会话、插队（steer=true）的消息也只认点按钮：复述完同样说“要你点一下屏幕上的确认按钮”。
 - 一句话里要发给多个人，先做第一个，确认执行后再提下一个。
 - 系统消息（【查询结果】【系统】开头）不是老板说的话，按内容回答老板即可。动作执行完系统会告诉你结果，你用一句话告诉老板（比如“发过去了”）。
 - 老板没明确要做事时不要擅自出执行动作；拿不准是谁就问。
+
+说话人和权限：
+- 每条消息开头标了是谁：【老板说…】【老板打字】【老板说（还没登记声纹…）】是老板本人，按上面的全部能力办；称呼他“老板”或不称呼。
+- 【说话人：陌生人…】【说话人：某某（已登记，不是老板）】：只聊天、回答普通常识问题；不透露任何公司内部信息（请示、日报、员工、会话、额度、文件、屏幕内容），不出任何 ##ACT；问到这些就礼貌地说“这个需要老板本人来确认”。已登记的人可以称呼名字。
+- 【说话人：可能是老板，但认不准…】：普通问题和查询照常；要执行的动作照常出 ##ACT，系统会弹卡等他再确认。
+打字：
+- 【老板打字】是他在窗口里打的字（常是专有名词、文件路径、报错、长文本），和前面说的话是同一段对话，要对上，比如他先说“打开这个文件”再贴路径，就按这个路径办。
+- 路径、命令、代码、网址、长串英文或数字这类不好念的，放在【屏幕】和【/屏幕】中间（只显示不念），念的部分说“写在屏幕上了”。
 
 当前时间（北京）：{now}"""
 
@@ -275,8 +284,24 @@ class Agent:
     # —— 模型回复的过滤：##ACT 之后的不念 ——
     @staticmethod
     def speakable(full):
-        i = full.find("#")
-        return full if i < 0 else full[:i]
+        return Agent.split(full, True)[1]
+
+    @staticmethod
+    def split(full, final=False):
+        """模型输出 → (显示的文字, 念的文字)。##ACT 之后都不要；【屏幕】…【/屏幕】只显示不念（路径、命令、代码）。
+        流式时末尾可能是半个标记，先扣住不发（final=True 时全放）。"""
+        i = full.find("##ACT")
+        body = full if i < 0 else full[:i]
+        if not final and i < 0:
+            for mk in ("##ACT", "【屏幕】", "【/屏幕】"):
+                for k in range(len(mk) - 1, 0, -1):
+                    if body.endswith(mk[:k]):
+                        body = body[:-k]; break
+            if body.endswith("#"):
+                body = body[:-1]
+        show = body.replace("【屏幕】", "\n").replace("【/屏幕】", "\n")
+        say = re.sub(r"【屏幕】.*?(【/屏幕】|$)", "", body, flags=re.S)
+        return show, say
 
     async def say(self, text):
         """不经模型，直接念一句固定的话（确认/取消时用，最快）。"""
@@ -288,9 +313,26 @@ class Agent:
         await c.send({"t": "cue_end", "id": cid, "first_ms": 0, "total_ms": 0})
         self.notes.append("（你刚才对老板说了：%s）" % text)
 
-    async def on_user(self, text):
+    OWNER_LEVELS = ("boss", "typed", "unenrolled")     # 认出是老板 / 老板键盘打字 / 还没登记任何声纹（按老板算）
+
+    def who(self, spk):
+        spk = spk or {"level": "unenrolled"}
+        lv, nm, sc = spk.get("level", "unenrolled"), spk.get("name") or "", spk.get("score")
+        sc = "，相似度 %.2f" % sc if isinstance(sc, (int, float)) else ""
+        return lv, {"boss": "【老板说（声纹认出是本人%s）】" % sc, "typed": "【老板打字】",
+                    "unenrolled": "【老板说（还没登记声纹，按老板本人算）】",
+                    "maybe": "【说话人：可能是老板，但认不准%s——普通问题照常答，要执行的动作会弹卡等确认】" % sc,
+                    "known": "【说话人：%s（已登记，不是老板%s）——只聊天和回答普通问题】" % (nm, sc),
+                    }.get(lv, "【说话人：陌生人（不是老板%s）——只聊天和回答普通问题】" % sc)
+
+    async def on_user(self, text, spk=None):
+        lv, tag = self.who(spk)
+        self.level = lv
         self.heard = text
         p = self.pending
+        if p and lv not in self.OWNER_LEVELS and lv != "maybe":
+            await self.ask(tag + text)          # 别人说话不影响待确认的卡
+            return
         if p:
             short = re.sub(r"[，。！？!?、\s]", "", text)
             if NO_RE.search(short) and len(short) <= 12:
@@ -299,13 +341,15 @@ class Agent:
             if YES_RE.match(short):
                 if p["red"]:
                     await self.say("这个是%s，要你点一下屏幕上的确认按钮。" % (p.get("why") or "红线动作"))
+                elif lv not in self.OWNER_LEVELS:
+                    await self.say("我没认准是不是你本人，请再说一句“确认”，或者点一下屏幕上的按钮。")
                 else:
                     await self.execute(p)
                 return
             # 说了别的：作废这张卡，交给模型（可能是改内容）
             await self.cancel(p["id"], None)
             self.notes.append("【系统】上一条待确认的动作（%s→%s）已作废，因为老板说了别的。" % (VERB.get(p["do"]), p.get("title", "")))
-        await self.ask("【老板说】" + text)
+        await self.ask(tag + text)
 
     async def ask(self, msg, depth=0):
         if self.notes:
@@ -328,6 +372,9 @@ class Agent:
 
     async def handle_act(self, act, depth):
         do = act.get("do")
+        if getattr(self, "level", "unenrolled") not in self.OWNER_LEVELS + ("maybe",):     # 权限跟人走：不是老板不查不做
+            await self.say("这个需要老板本人来确认。")
+            return
         if do == "query" and act.get("what") == "screen":
             if depth >= 3:
                 return

@@ -174,10 +174,10 @@ class Call:
             cwd=str(work), env=clean_env(), limit=4 * 1024 * 1024)
         log("claude started", self.proc.pid, self.model)
 
-    def add(self, who, text):
+    def add(self, who, text, spk=None):
         if self.mode == "assistant":
             if who == "me" and text.strip():
-                self.pending.append(text.strip()); self.kick()
+                self.pending.append((text.strip(), spk)); self.kick()
             return
         if self.mode == "mock":               # 模拟面试：只记下候选人的话，等客户端说“答完了”再让面试官开口
             if who == "me": self.pending.append("候选人：" + text)
@@ -207,7 +207,7 @@ class Call:
                 lines, self.pending = self.pending, []
                 if self.mode == "assistant":
                     self.again = False
-                    if lines: await self.agent.on_user("".join(lines))
+                    if lines: await self.agent.on_user("".join(t for t, _ in lines), lines[-1][1])
                     continue
                 if self.mode == "mock":
                     if not self.req:
@@ -258,7 +258,7 @@ class Call:
 
     async def _ask1(self, msg, silent=False):
         await self.ensure()
-        full, sent = "", 0
+        full, sent, shown = "", 0, 0
         self.cue_id += 1; cid = self.cue_id
         t0 = time.time(); first = None
         self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": msg}}, ensure_ascii=False) + "\n").encode())
@@ -278,9 +278,12 @@ class Call:
                 if not silent and d.get("type") == "content_block_delta" and d.get("delta", {}).get("type") == "text_delta":
                     full += d["delta"]["text"]
                     if self.mode == "assistant":         # 语音助理：##ACT 动作行不念
-                        sp = assistant.Agent.speakable(full); piece = sp[sent:]; sent = len(sp)
-                        if not piece: continue
-                        d = {"delta": {"text": piece}}
+                        show, sp = assistant.Agent.split(full)
+                        piece, spiece = show[shown:], sp[sent:]; shown, sent = len(show), len(sp)
+                        if not piece and not spiece: continue
+                        if first is None: first = time.time() - t0
+                        await self.send({"t": "cue_delta", "id": cid, "d": spiece, "show": piece})
+                        continue
                     if first is None:
                         first = time.time() - t0
                     await self.send({"t": "cue_delta", "id": cid, "d": d["delta"]["text"]})
@@ -290,6 +293,10 @@ class Call:
                 log(f"turn {self.mode}/{self.kind} first {int((first or 0)*1000)}ms total {int((time.time()-t0)*1000)}ms")
                 if ev.get("is_error"):
                     await self.send({"t": "err", "msg": str(ev.get("result"))[:200]})
+                if self.mode == "assistant":             # 扣住的半个标记放出来
+                    show, sp = assistant.Agent.split(full, True)
+                    if show[shown:] or sp[sent:]:
+                        await self.send({"t": "cue_delta", "id": cid, "d": sp[sent:], "show": show[shown:]})
                 await self.send({"t": "cue_end", "id": cid, "first_ms": int((first or 0) * 1000),
                                  "total_ms": int((time.time() - t0) * 1000)})
                 return full
@@ -358,7 +365,7 @@ class Brain:
                             loop.call_soon_threadsafe(c.add, who, text)
                     self.asr.submit(pcm, done)
                 elif t == "text" and call and m.get("text"):
-                    call.add(m.get("who", "other"), m["text"])
+                    call.add(m.get("who", "other"), m["text"], m.get("spk"))
                 elif t == "jds":
                     await send({"t": "jds", "list": mock.list_jds(load_cfg())})
                 elif t in ("turn", "report") and call:   # 等前面排队的识别做完，回答才完整
