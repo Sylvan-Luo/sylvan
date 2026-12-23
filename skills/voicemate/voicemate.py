@@ -247,6 +247,7 @@ def grab_screen(maxside=1600):
     b = io.BytesIO(); im.save(b, "JPEG", quality=78)
     return base64.b64encode(b.getvalue()).decode(), t, size
 
+SENS_RE = re.compile(r"([?&#;](?:[^=&#;\s]*?(?:sid|token|code|ticket|session|auth|key|sig|signature|passw|pwd|access|refresh|credential|state)[^=&#;\s]*)=)[^&#;\s]*", re.I)
 BROWSERS = ("msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "360se.exe", "qqbrowser.exe", "sogouexplorer.exe")
 UIA_PS = r"""
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -413,7 +414,7 @@ class Core:
             url, title, err = browser_url()
         except Exception as e:
             url, title, err = "", "", repr(e)[:100]
-        logf("voicemate 浏览器网址", url[:80], title[:30], err)
+        logf("voicemate 浏览器网址", re.sub(r"[?#].*$", "", url)[:80], title[:30], err)
         self.link.send({"t": "browser", "url": url, "title": title, "err": err})
 
     def act(self, aid, ok):
@@ -514,6 +515,7 @@ class App:
         if self.txt.tag_ranges("partial"): self.txt.delete("partial.first", "partial.last")
         head = (self.label(spk) if who == "me" else "小安") + "："
         tag = "bot" if who != "me" else ("me" if (spk or {}).get("level") in (None, "unenrolled", "boss", "typed") else "other")
+        text = SENS_RE.sub(r"\1***", text)        # 网址里的登录凭证参数不显示、不存
         self.txt.insert("end", head + text + "\n", tag); self.txt.see("end")
         if self.save.get():
             os.makedirs(REC_DIR, exist_ok=True)
@@ -601,7 +603,7 @@ class App:
                     if self.txt.tag_ranges("partial"): self.txt.delete("partial.first", "partial.last")
                     self.txt.insert("end", "我：" + p + "\n", "partial"); self.txt.see("end")
                 elif k == "me": self.line("me", *(p if isinstance(p, tuple) else (p, None)))
-                elif k == "reply": self.big.config(text=p)
+                elif k == "reply": self.big.config(text=SENS_RE.sub(r"\1***", p))
                 elif k == "reply_done": self.line("bot", p.strip())
                 elif k == "interrupt" and p: self.big.config(text="（" + p + "）")
                 elif k == "detail":

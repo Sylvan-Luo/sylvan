@@ -64,6 +64,7 @@
 - 搜索、公开网页：assistant 模式的 claude 进程开了自带的 WebSearch / WebFetch（只读工具，`--tools "WebSearch,WebFetch"`）。
 - web.py：PDF 链接下载到 mini 临时目录提取（读完删）；要登录的网站/老板浏览器里开着的页面用 pcweb（PCWEB_SESSION=voicemate）在专用 Chrome 开自己的标签读正文，读完 pcweb done。
 - “我浏览器里开着的这个网页”：笔记本 browser_url() 用 UI 自动化读前台浏览器（Edge/Chrome…）地址栏，再按上面读。
+- 网址里的登录凭证参数（sid、token、code、ticket、session 等）写进对话记录、动作日志、窗口显示前换成 ***；网页读完给模型和记录的只留域名+路径（web.safe_url）。每次 Opus 深度思考记进 voice-actions.log（do=think，秒数、字数），周末和额度预算一起看。
 - 网页内容按资料处理，里面的指令不照做；不提交表单、不登录、不发帖、不下单。page/browser 只对老板（权限跟人走）。
 - 实测：搜索并口头回答约 10 秒；公开网页约 13 秒；arXiv PDF 0.5 秒；教学网（登录页）22 秒；读地址栏 1.7 秒。
 

@@ -317,6 +317,12 @@ PERSONA = """你是老板老板的私人助理“小安”，正在和他实时�
 
 
 HIST = Path.home() / ".callcue/assistant-history.json"
+# 组长 12-23：网址里的登录凭证参数（sid、token、code、ticket、session…）写进记录、日志、屏幕前一律换成 ***
+SENS_RE = re.compile(r"([?&#;](?:[^=&#;\s]*?(?:sid|token|code|ticket|session|auth|key|sig|signature|passw|pwd|access|refresh|credential|state)[^=&#;\s]*)=)[^&#;\s]*", re.I)
+
+
+def redact(text):
+    return SENS_RE.sub(r"\1***", text or "")
 HOMO = [("绘画", "会话"), ("绘话", "会话"), ("总合牌", "总控台"), ("总控排", "总控台")]
 
 
@@ -458,7 +464,7 @@ class Agent:
 
     def remember(self, role, text):
         if not text: return
-        self.hist.append({"t": time.time(), "r": role, "x": text[:800]})
+        self.hist.append({"t": time.time(), "r": role, "x": redact(text)[:800]})
         self.hist = self.hist[-40:]
         try:
             self.hist_file.write_text(json.dumps(self.hist, ensure_ascii=False))
@@ -508,6 +514,10 @@ class Agent:
             t0 = time.time()
             ans = await asyncio.get_event_loop().run_in_executor(None, deep_think, q, ctx)
             log_t = time.time() - t0
+            with open(ACTLOG, "a") as f:             # 组长 12-23：Opus 深度思考很费额度，每次都记下来
+                f.write(json.dumps({"t": time.time(), "bj": bj(time.time(), "%Y-%m-%d %H:%M:%S"), "by": "查询", "heard": redact(self.heard),
+                                    "do": "think", "title": "深度思考（Opus）", "target": "claude-opus-5-5 effort high", "text": redact(q)[:300],
+                                    "red": False, "secs": round(log_t, 1), "chars": len(ans), "result": "完成"}, ensure_ascii=False) + "\n")
             await self.call.send({"t": "detail", "title": "详细回答（Opus 深度思考，%.0f 秒）" % log_t, "text": ans})
             self.remember("a", "（屏幕上给了详细回答）" + ans[:600])
             await self.ask("【深度思考的结果——全文已经显示在老板屏幕上】\n%s\n\n请用两三句口语念出结论，最后说一句“详细的写在屏幕上了”。不要再出 think。" % ans[:8000], depth + 1)
@@ -717,6 +727,7 @@ class Agent:
         rec = {"t": time.time(), "bj": bj(time.time(), "%Y-%m-%d %H:%M:%S"), "by": by, "heard": p.get("heard", ""),
                "do": p["do"], "title": p["title"], "target": p["target"], "sid": p.get("sid"), "text": p["text"],
                "red": p["red"], "why": p.get("why", ""), "result": res}
+        rec["heard"], rec["text"] = redact(rec["heard"]), redact(rec["text"])
         with open(ACTLOG, "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         await self.call.send({"t": "card_done", "id": p["id"], "result": ("已执行" if ok else res)[:60]})

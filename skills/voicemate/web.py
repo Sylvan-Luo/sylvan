@@ -10,6 +10,13 @@ ENV = dict(os.environ, PCWEB_SESSION="voicemate")
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36"
 
 
+def safe_url(url):
+    """记录和给模型看的网址：只留域名和路径（查询参数里可能有登录凭证）。"""
+    from urllib.parse import urlsplit
+    u = urlsplit(url)
+    return "%s://%s%s" % (u.scheme or "https", u.netloc, u.path)
+
+
 def _pc(*args, timeout=60):
     r = subprocess.run([PCWEB, *args], capture_output=True, text=True, timeout=timeout, env=ENV)
     return (r.stdout or "").strip(), (r.stderr or "").strip()
@@ -36,7 +43,7 @@ def read_pdf(url, limit=14000):
             f.write(r.read(80 * 1024 * 1024))
         x = subprocess.run([files.PDFPY, "-I", "-c", files.EXTRACT, p], capture_output=True, text=True, timeout=120)
         t = x.stdout or ("提取失败：" + x.stderr[-200:])
-        return "【PDF %s】\n%s" % (url, t[:limit] + ("\n……（后面还有 %d 字）" % (len(t) - limit) if len(t) > limit else ""))
+        return "【PDF %s】\n%s" % (safe_url(url), t[:limit] + ("\n……（后面还有 %d 字）" % (len(t) - limit) if len(t) > limit else ""))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -58,7 +65,7 @@ def read_browser(url, limit=14000):
         if not text:
             return "页面没读到文字（%s）" % err[-200:]
         login = re.search(r"登录|统一身份认证|IAAA|Sign in|扫码", text[:600]) and len(text) < 1500
-        head = "【%s】%s\n" % (title.strip('"'), url)
+        head = "【%s】%s\n" % (title.strip('"'), safe_url(url))
         if login:
             head += "（看起来是登录页：专用浏览器里这个网站没登录。告诉老板需要他在专用浏览器里登录一次，你不能替他登录。）\n"
         return head + text[:limit] + ("\n……（后面还有 %d 字）" % (len(text) - limit) if len(text) > limit else "")
