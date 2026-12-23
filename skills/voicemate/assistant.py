@@ -360,7 +360,7 @@ class Agent:
             await self.ask("【系统】动作内容是空的，请问老板要说什么。", depth + 1)
             return
         red = bool(act.get("red")) or do == "delete" or bool(RED_RE.search(card["text"] + (act.get("text") or "")))
-        strong = do in ("interrupt", "new") or bool(card.get("steer"))      # 组长 12-23：中断、新开、插队指令也只认点击
+        strong = do in ("interrupt", "new") or bool(card.get("steer") or act.get("urgent"))      # 组长 12-23：中断、新开、插队指令也只认点击
         card["red"] = red or strong
         card["why"] = "红线动作" if red else ("中断会话" if do == "interrupt" else "新开会话" if do == "new" else "插队指令") if strong else ""
         self.seq += 1

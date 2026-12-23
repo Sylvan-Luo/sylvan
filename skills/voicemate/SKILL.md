@@ -7,6 +7,6 @@ description: 语音助理 voicemate（“小安”）：老板在笔记本上直
 
 - 老板用法：桌面「05 代码项目/语音助理voicemate」→ 双击「语音助理小安」→ 直接说话；一开口助理就停。
 - 代码 `~/tools/voicemate`：`voicemate.py`（笔记本端，部署到 %LOCALAPPDATA%\callcue，import callcue.py）、`assistant.py`（人设 + 公司只读信息，mini 大脑 assistant 模式读取）、`tts_samples.py`（音色试听）。大脑是 `~/tools/callcue/brain.py`。细节和延迟见 README。
-- 第二版（12-23）能执行动作：每个动作先复述并弹确认卡，口头“确认/对/发吧”或点按钮才执行；红线（钱、对外发消息、删除会话、提交作业）以及中断会话、新开会话、插队指令只认点按钮；卡片写目标全名+编号+原文。发出的消息开头是“（老板语音指示，经语音助理转达）”——员工收到就当老板直接指示。留痕 ~/claude-ui/run/company/voice-actions.log。
+- 第二版（12-23）能执行动作：每个动作先复述并弹确认卡，口头“确认/对/发吧”或点按钮才执行；红线（钱、对外发消息、删除会话、提交作业）以及中断会话、新开会话、插队（steer）或带 urgent 的消息一律红卡、只认点按钮；卡片写目标全名+编号+原文。发出的消息开头是“（老板语音指示，经语音助理转达）”——员工收到就当老板直接指示。留痕 ~/claude-ui/run/company/voice-actions.log。
 - 改动作/人设在 assistant.py；自测只对自己新开的测试会话发，测完删；对会话的测试计划先 peer 后勤组长。离线检查要把 Agent._do 换成假的，别让口头“对”真发出去。
 - 测试：`python voicemate.py --file x.wav`（静音回放）。碰老板麦克风、弹窗口前先报测试计划给组长。

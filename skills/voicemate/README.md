@@ -27,7 +27,7 @@
   feedback（/api/company/feedback ok/like/redo）、new（/api/send 不带 sid + /api/rename + /api/folders assign）、interrupt、delete、todo（run/company/voice-todos.md）。
 - 找目标：resolve() 按标题/组名模糊匹配（“量化组/量化组长”→ 组长）；多个或没有就让模型问老板。
 - 两道保险：每个执行动作窗口弹确认卡，老板说“确认/对/发吧”或点按钮才执行，说“算了/不对”取消，说别的就作废这张卡；
-  红线（钱、对外发消息、删除会话、提交作业，模型标 red 或关键词命中）和中断会话、新开会话、插队指令（组长 12-23）只认点按钮。
+  红线（钱、对外发消息、删除会话、提交作业，模型标 red 或关键词命中）和中断会话、新开会话、插队（steer）或带 urgent 的消息（组长 12-23）一律红卡、只认点按钮。
 - 确认卡写目标会话全名 + 编号（sid 前 8 位）+ 要发的原文。
 - 留痕：~/claude-ui/run/company/voice-actions.log（JSON 行：时间、谁确认、听到的原话、动作、目标、内容、结果），窗口「动作记录」可翻看。
 - 自测：直接连 ~/.callcue/brain.sock 发 `{"t":"start","mode":"assistant"}` + `{"t":"text","who":"me","text":…}`，对自己新开的测试会话发，测完删除；不要给真实员工发测试消息。
