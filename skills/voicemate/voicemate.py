@@ -143,10 +143,14 @@ class Speakers:
 
     def identify(self, a):
         import numpy as np
-        if OWNER not in self.prints: return {"level": "unenrolled"}     # 老板没登记前所有人按老板处理（窗口挂红字提示）
-        if self.ex is None or len(a) < 16000 * 0.6: return {"level": "stranger", "name": "没认出", "score": None}
+        if not self.prints: return {"level": "unenrolled"}
+        owner_missing = OWNER not in self.prints       # 老板没登记：认出是已登记的别人按那个人处理，认不出的按老板处理（组长 12-23）
+        if self.ex is None or len(a) < 16000 * 0.6:
+            return {"level": "unenrolled"} if owner_missing else {"level": "stranger", "name": "没认出", "score": None}
         v = self.emb(a)
         best, sc = max(((n, float(v @ np.array(p["emb"]))) for n, p in self.prints.items()), key=lambda x: x[1])
+        if owner_missing:
+            return {"level": "known", "name": best, "score": round(sc, 2)} if sc >= HI else {"level": "unenrolled", "score": round(sc, 2)}
         lv = ("boss" if best == OWNER else "known") if sc >= HI else ("maybe" if best == OWNER and sc >= LO else "stranger")
         return {"level": lv, "name": best if lv != "stranger" else "陌生人", "score": round(sc, 2)}
 
@@ -411,7 +415,7 @@ class App:
         self.big = tk.Label(r, text="直接说话就行，比如“今天有什么要我拍板的？”", font=("Microsoft YaHei", 15, "bold"),
                             fg="#1a2b4c", bg="#eaf1fb", justify="left", anchor="nw", wraplength=int(520 * s), padx=10, pady=8)
         self.big.pack(fill="x", padx=8)
-        self.vp_warn = tk.Label(r, text="⚠ 尚未登记声纹，所有人按老板处理（点右上「登记声纹」登记老板本人）", fg="#c62828", bg="#fde7e7",
+        self.vp_warn = tk.Label(r, text="⚠ 尚未登记老板声纹，认不出的人按老板处理（点右上「登记声纹」登记老板本人）", fg="#c62828", bg="#fde7e7",
                                 font=("Microsoft YaHei", 10, "bold"), anchor="w", padx=8)
         self.card = tk.Frame(r, bg="#fff4d6", highlightthickness=2, highlightbackground="#e0a800")
         self.card_head = tk.Label(self.card, font=("Microsoft YaHei", 11, "bold"), bg="#fff4d6", fg="#7a4b00", anchor="w", justify="left", wraplength=int(520 * s))
