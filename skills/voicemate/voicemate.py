@@ -286,6 +286,8 @@ def browser_url():
 def norm(t):
     return re.sub(r"[\s，。！？、,.!?：:；;“”\"'…~—-]", "", t)
 
+CONNECTING = "正在连大脑，几秒就好（这时说的话连上后马上回答）…"
+
 class Core:
     """不带界面的核心：识别 → 大脑 → 合成 → 播放，打断。界面和测试都用它。"""
     def __init__(self, ui, mute=False):
@@ -300,7 +302,7 @@ class Core:
         self.backlog = []
         def on_conn():
             self.link.send({"t": "start", "mode": "assistant", "background": "client=" + ("dry" if DRY or mute else "main")})
-            time.sleep(1.5)
+            self.ui("ready", None)     # 同一条连接按顺序处理：start 之后的话大脑会排在预热后面，不用再干等
             for t in self.backlog: self.link.send({"t": "text", "who": "me", "text": t})
             self.backlog = []
         self.link.after_connect = lambda: threading.Thread(target=on_conn, daemon=True).start()
@@ -458,7 +460,7 @@ class App:
         tk.Button(bar, text="动作记录", command=self.show_log, width=8).pack(side="right")
         tk.Button(bar, text="登记声纹", command=self.enroll_dialog, width=8).pack(side="right", padx=4)
         self.actlog, self.card_id = [], None
-        self.big = tk.Label(r, text="直接说话就行，比如“今天有什么要我拍板的？”", font=("Microsoft YaHei", 15, "bold"),
+        self.big = tk.Label(r, text=CONNECTING, font=("Microsoft YaHei", 15, "bold"),
                             fg="#1a2b4c", bg="#eaf1fb", justify="left", anchor="nw", wraplength=int(520 * s), padx=10, pady=8)
         self.big.pack(fill="x", padx=8)
         self.vp_warn = tk.Label(r, text="⚠ 尚未登记老板声纹，认不出的人按老板处理（点右上「登记声纹」登记老板本人）", fg="#c62828", bg="#fde7e7",
@@ -611,6 +613,8 @@ class App:
                     if self.txt.tag_ranges("partial"): self.txt.delete("partial.first", "partial.last")
                     self.txt.insert("end", "我：" + p + "\n", "partial"); self.txt.see("end")
                 elif k == "me": self.line("me", *(p if isinstance(p, tuple) else (p, None)))
+                elif k == "ready":
+                    if self.big.cget("text") == CONNECTING: self.big.config(text="连上了，直接说话就行，比如“今天有什么要我拍板的？”")
                 elif k == "reply": self.big.config(text=SENS_RE.sub(r"\1***", p))
                 elif k == "reply_done": self.line("bot", p.strip())
                 elif k == "interrupt" and p: self.big.config(text="（" + p + "）")
