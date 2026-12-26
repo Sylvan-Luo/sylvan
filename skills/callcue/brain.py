@@ -130,6 +130,17 @@ try:                                               # 后勤「面试问答」的
 except Exception as _e:
     ia = None
 
+def vi_attach(jd):
+    """预置 JD 里的「@附：路径」行换成那份材料（只认 ~/data 下的 md，去掉开头的 yaml）。"""
+    def one(m):
+        f = Path(os.path.expanduser(m.group(1).strip())).resolve()
+        if not str(f).startswith(str((Path.home() / "data").resolve())) or f.suffix != ".md" or not f.exists():
+            log("attach skip", f); return ""
+        t = f.read_text()
+        t = re.sub(r"\A---\n.*?\n---\n", "", t, flags=re.S)
+        return "【附：%s】\n%s" % (f.stem, t[:9000])
+    return re.sub(r"(?m)^@附[:：]\s*(.+)$", one, jd)
+
 def vi_role(t):
     if re.search(r"量化|因子|期权|衍生品|CTA|alpha|交易|金融工程|多因子", t, re.I): return "quant"
     if re.search(r"科研|导师|研究院|实验室|课题|PhD|硕博|研究助理", t, re.I): return "research"
@@ -202,6 +213,7 @@ class Call:
             except Exception: opt = {"note": background}
             self.model = cfg.get("vinterview_model", cfg.get("assistant_model", model))
             jd = (mock.read_jd(cfg, opt.get("jd", "")) if opt.get("jd") else "") or ""
+            jd = vi_attach(jd)
             jd = (jd + "\n" + opt.get("jd_text", "")).strip()
             resume = vi_resume_text(opt.get("resume", ""))
             note = opt.get("note", "")
@@ -213,7 +225,7 @@ class Call:
                 prof = read_files(cfg, "profile_files", "interview")
             lt = time.localtime(); grade = lt.tm_year - 2024 + (1 if lt.tm_mon >= 9 else 0)
             self.system = prof if self.blocked else (VI_PROMPT + "\n\n今天是 %s。老板 2024 年 9 月入学北大本科，现在读大%s（说年级以这里为准，资料里的年级可能是旧的）。" % (time.strftime("%Y-%m-%d"), "一二三四五"[max(0, min(grade, 5) - 1)]) +
-                           ("\n\n【岗位 JD】\n" + jd[:6000] if jd else "") +
+                           ("\n\n【岗位 JD】\n" + jd[:14000] if jd else "") +
                            ("\n\n【老板的补充说明（面试前填写）】\n" + opt["note"].strip() if opt.get("note", "").strip() else "") +
                            ("\n\n【这次投的定制简历（只能用这里和下面资料里有的事实）】\n" + resume if resume else "") +
                            ("\n\n【老板的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
