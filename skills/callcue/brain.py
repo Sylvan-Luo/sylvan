@@ -219,7 +219,12 @@ class Call:
                            ("\n\n【老板的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
             log("vinterview start", self.role, "blocked" if self.blocked else "", "ia" if ia else "no-ia", opt.get("jd", ""), "jd_text", len(opt.get("jd_text", "")), "resume", opt.get("resume", ""), len(resume))
         else:
-          self.system = (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
+          if mode == "interview" and ia:          # 提词器面试：同样用「面试问答」档案代替旧简历文件（老板要求两个都用）
+              self.role = vi_role(background)
+              self.blocked = ia.blocked(background)
+              prof = ia.system(self.role, background) + "\n\n【特例】对方问有没有用 AI、是不是在看稿：只输出“（这个请你自己如实回答，别照念）”，括号保留，这是唯一可以用括号的情况。"
+              log("interview start", self.role, "blocked" if self.blocked else "", "ia")
+          self.system = prof if getattr(self, "blocked", False) else (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
                        ("\n\n【客户沟通规则（必须遵守）】\n" + rules if rules else "") +
                        ("\n\n【这通电话的背景（老板通话前填写）】\n" + background.strip() if background.strip() else "") +
                        ("\n\n【老板的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
@@ -297,8 +302,8 @@ class Call:
                 msg = ""
                 if lines:
                     msg += ("【新的面试记录】\n" if self.mode == "vinterview" else "【新的通话记录】\n") + "\n".join(lines) + "\n\n"
-                q = "".join(l[4:] for l in lines if l.startswith("面试官："))
-                if self.mode == "vinterview" and q and ia and not getattr(self, "blocked", False):
+                q = "".join(l[l.index("：") + 1:] for l in lines if l.startswith(("面试官：", "对方：")))
+                if self.mode in ("vinterview", "interview") and q and ia and not getattr(self, "blocked", False):
                     try: msg += "【这题的提示材料】\n" + ia.as_text(ia.context(q, self.role)) + "\n\n"
                     except Exception as e: log("ia context fail", e)
                 msg += ("上一句台词换一个说法（换个角度，同样简短）。" if self.again and not lines
