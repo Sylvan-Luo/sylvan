@@ -303,8 +303,9 @@ class Core:
         self.backlog = []
         self.mute_flag = mute
         self.iv, self.lb, self.t_q_end = None, None, None     # 面试模式：设置、线上面试的电脑声音识别、面试官说完的时刻
+        self.cur_call = None
         def on_conn():
-            self.link.send(self._start_msg())
+            self.send_start()
             self.ui("ready", None)     # 同一条连接按顺序处理：start 之后的话大脑会排在预热后面，不用再干等
             for t in self.backlog: self.link.send({"t": "text", "who": "me", "text": t})
             self.backlog = []
@@ -313,6 +314,11 @@ class Core:
         self.spk = Speakers()
         self.ubuf, self.enrolling, self.enroll_buf = [], False, []
         self.show = ""
+
+    def send_start(self):
+        """开场（换模式）：之前那通的回答编号作废，等大脑回 started 再收新回答（编号每通从头数，不能混用）。"""
+        self.cur_call, self.drop = "pending", set()
+        return self.link.send(self._start_msg())
 
     def _start_msg(self):
         if self.iv:
@@ -324,7 +330,8 @@ class Core:
         self.interrupt("")
         self.iv = {"opts": opts, "online": online}
         logf("voicemate 面试模式 开", "线上" if online else "线下", opts.get("jd", ""), opts.get("resume", ""))
-        self.link.send(self._start_msg())
+        self.iv_buf, self.iv_partial, self.iv_forced = [], "", ""
+        self.send_start()
         if online and not self.lb:
             stop = threading.Event()
             asr2 = AliyunASR(self.key, self._iv_partial, self._iv_question,
@@ -339,16 +346,36 @@ class Core:
         logf("voicemate 面试模式 关")
         self.iv = None
         if self.lb: self.lb[0].set(); self.lb[1].stop.set(); self.lb = None
-        self.link.send(self._start_msg())
+        self._iv_cancel()
+        self.send_start()
 
     listen_ok = staticmethod(lambda: True)       # 界面把“暂停聆听”接进来
 
     IV_HOLD = 0.45            # 面试官一句说完后再等这么久：他接着说（中间换气被切成两句）就合成一题，免得对半句话出回答
 
+    QEND = re.compile(r"(？|\?|吗|呢|吧|么|嘛|怎么样|怎么做|为什么|为啥|说说|讲讲|聊聊|谈谈|介绍一下|解释一下|举个例子|是什么|是啥|什么|哪些|哪个|如何|多少|几个|对吧|是不是|有没有|能不能|可不可以)[。.!！~～]*$")
+
+    QANY = re.compile(r"为什么|为啥|怎么|如何|什么|哪些|哪个|多少|吗|呢|？|\?|说说|讲讲|介绍一下|解释一下")
+
     def _iv_partial(self, text):
         if not text: return
+        self.iv_partial = text
         if getattr(self, "iv_buf", None): logf("voicemate 面试 partial 推迟发题", text[:20])
         self._iv_cancel(2.5); self.ui("partial", ("面试官", text))
+
+    def force(self):
+        """老板按「出答案」/F8：把攒着的、正在说的，当场当成问题发出去。"""
+        if not self.iv: return
+        self._iv_cancel()
+        if not getattr(self, "iv_buf", None) and self.iv_partial:
+            t = self.iv_partial; self.iv_forced = norm(t)
+            logf("voicemate 面试 手动出答案（用还没说完的话）", t[:30])
+            self.ui("iv_q", (t + "（按了出答案）", None)); self.ui("card_q", t); self.iv_buf = [t]
+        if getattr(self, "iv_buf", None):
+            self.t_q_end = time.time(); return self._iv_flush(force=True)
+        logf("voicemate 面试 手动出答案（没有新话）")
+        self.t_q_end = time.time(); self.ui("card_q", "（按了出答案）"); self.ui("card_sent", None)
+        self.link.send({"t": "text", "who": "other", "text": "（老板按了“出答案”：请就面试官刚才最后说的内容给出回答）"})
 
     def _iv_cancel(self, later=None):
         t = getattr(self, "iv_timer", None)
@@ -359,32 +386,45 @@ class Core:
     def _iv_question(self, text, spk=None, now=False):
         text = (text or "").strip()
         if not text or not self.iv: return
-        self.ui("iv_q", (text, spk))
+        self.iv_partial = ""
+        f, self.iv_forced = getattr(self, "iv_forced", ""), ""
+        if f:                                         # 按出答案时已经用半句发过了：同一句的完整版不再重复发
+            t = norm(text)
+            if t and (t.startswith(f) or f in t) and len(t) - len(f) < 6:
+                logf("voicemate 面试 已手动发过，跳过", text[:30]); return
+        self.ui("iv_q", (text, spk)); self.ui("card_q", text)
         self.iv_buf = getattr(self, "iv_buf", []) + [text]
         self.t_q_end = time.time()
         self._iv_cancel()
-        if now: return self._iv_flush()
-        self.iv_timer = threading.Timer(self.IV_HOLD, self._iv_flush); self.iv_timer.daemon = True; self.iv_timer.start()
+        if now or self.QEND.search(text): return self._iv_flush()      # 问句结尾：立刻出答案
+        hold = 1.5 if self.HALF.search(text) else self.IV_HOLD           # “那你说一下，”“还有，”这种明显没说完的多等一会儿
+        self.iv_timer = threading.Timer(hold, self._iv_flush); self.iv_timer.daemon = True; self.iv_timer.start()
 
-    ACK = re.compile(r"^(好的?|嗯+|对|是的?|行|明白了?|了解|ok|okay|哦+|噢+)+$", re.I)
+    ACK = re.compile(r"^(好的?|好吧|嗯+|嗯哼|对+|是的?|行|明白了?|了解了?|ok|okay|哦+|噢+|没问题|可以|收到|h?m+|uh+|um+|en+|yeah|yes|right|sure)+$", re.I)
+    HALF = re.compile(r"(一下|的话|就是|然后|比如|那个|这个|关于|还有|另外|而且|以及|首先|其次|和|跟|与|说|讲|问|想|看|那|嗯)[，,、…]*[。.]?$")
 
-    def _iv_flush(self):
+    def _iv_flush(self, force=False):
         self.iv_timer = None
         buf, self.iv_buf = getattr(self, "iv_buf", []), []
         q = "".join(buf).strip()
         if not q or not self.iv: return
         logf("voicemate 面试 发题 距出句 %.2fs" % (time.time() - (self.t_q_end or time.time())), q[:30])
-        if self.ACK.match(norm(q)):                 # 面试官只说了“好的/嗯”：不出回答，等他下一句
-            self.t_q_end = None; return
+        if self.ACK.match(norm(q)) and not force:   # 面试官只是附和（好的/嗯/对/OK/明白）：不出回答，等他下一句
+            self.t_q_end = None; self.ui("card_drop", None); return
+        self.ui("card_sent", None)
         if not self.link.send({"t": "text", "who": "other", "text": q}):
             self.ui("status", "大脑还没连上，这句没送出去")
+            self.ui("card_fail", None)
 
     def _iv_mic(self, text):
         """面试模式下麦克风的一句话：认出是老板 → 他在作答（记进上下文）；不是老板 → 面试官在问（线上面试时面试官走电脑声音，麦克风里别人的声音不重复算）。"""
         frames, self.ubuf = self.ubuf, []
         try: spk = self.spk.identify(utter_audio(frames))
         except Exception as e: logf("声纹识别失败", repr(e)); spk = {"level": "stranger", "name": "没认出", "score": None}
-        if spk.get("level") in ("boss", "maybe"):
+        lv = spk.get("level")
+        if lv == "maybe" and (self.QEND.search(text) or self.QANY.search(text) or getattr(self, "iv_buf", None)):
+            lv = "stranger"      # 认不准时：像问句，或者面试官上半句还攒着没发（“那你说一下，……”）→ 当面试官
+        if lv in ("boss", "maybe"):
             if getattr(self, "iv_buf", None): self._iv_cancel(); self._iv_flush()     # 他开始答了：先把攒着的题发出去
             self.ui("me", (text, spk)); self.link.send({"t": "text", "who": "me", "text": text, "spk": spk})
         elif self.iv["online"]:
@@ -417,7 +457,7 @@ class Core:
     def on_partial(self, text):
         if not text or self.is_echo(text): return
         if self.player.playing or self.tts: self.interrupt("你一开口我就停", text)
-        if self.iv and not self.iv["online"]: self._iv_cancel(2.5)      # 线下：麦克风又有人开口，先别急着发题
+        if self.iv and not self.iv["online"]: self._iv_cancel(2.5); self.iv_partial = text      # 线下：麦克风又有人开口，先别急着发题
         self.ui("partial", ("听到" if self.iv else "我", text))
 
     def on_final(self, text):
@@ -464,10 +504,15 @@ class Core:
     # ----- 说 -----
     def on_brain(self, m):
         t = m.get("t")
+        if t == "started":
+            self.cur_call, self.drop = m.get("call"), set(); return
+        if t.startswith("cue_") and "call" in m and m["call"] != self.cur_call:
+            logf("voicemate 丢弃上一通的回答", t, m.get("call"), m.get("id")); return
         if t in ("cue_start", "cue_end"): logf("voicemate", t, m.get("id"), "dropped" if m.get("id") in self.drop else "")
         if t == "cue_start" and self.iv:
             self.cue_id, self.reply, self.show = m["id"], "", ""
             self.player.stop(); self.tts = None
+            self.ui("card_start", (m["id"], m.get("q", "")))
         elif t == "cue_start":
             self.cue_id, self.reply, self.show = m["id"], "", ""
             self.player.stop(); gen = self.player.gen
@@ -489,7 +534,8 @@ class Core:
                 lat, self.t_q_end = time.time() - self.t_q_end, None
                 logf("voicemate 面试 latency 面试官说完→出字 %.2fs" % lat); self.ui("latency_iv", lat)
             if self.tts and m["d"] and not self.iv: self.tts.feed(m["d"])
-            self.ui("reply", self.show)
+            if self.iv: self.ui("card", (m["id"], self.show))
+            else: self.ui("reply", self.show)
         elif t == "cue_end" and m["id"] not in self.drop:
             if self.tts: self.tts.finish(); self.tts = None
             self.speak_end = time.time() + 2
@@ -547,11 +593,13 @@ class App:
         r.geometry("%dx%d+60+60" % (int(580 * s), int(720 * s))); r.configure(bg="#f7f9fc")
         self.listening = True
         self.save = tk.BooleanVar(value=True)
-        bar = tk.Frame(r, bg="#f7f9fc"); bar.pack(fill="x", padx=8, pady=6)
+        bar = self.bar = tk.Frame(r, bg="#f7f9fc"); bar.pack(fill="x", padx=8, pady=6)
         self.btn = tk.Button(bar, text="⏸ 暂停聆听", command=self.toggle, width=10); self.btn.pack(side="left")
         tk.Button(bar, text="■ 别说了", command=lambda: self.core.interrupt("已停"), width=8).pack(side="left", padx=4)
         self.ivbtn = tk.Button(bar, text="🎤 面试模式", command=self.iv_toggle, width=10, fg="#1f4e9c"); self.ivbtn.pack(side="left", padx=4)
         self.againbtn = tk.Button(bar, text="换个说法", command=lambda: self.core.link.send({"t": "again"}), width=8)
+        self.forcebtn = tk.Button(bar, text="⚡ 出答案 (F8)", command=lambda: self.core.force(), width=13, bg="#ef6c00", fg="white",
+                                  font=("Microsoft YaHei", 10, "bold"))
         self.ivwarn = tk.Label(r, text="⚠ 面试模式：小安不出声，只在这里出字。线上面试共享屏幕时，对方会看到这个窗口。", fg="#c62828", bg="#fde7e7",
                                font=("Microsoft YaHei", 9, "bold"), anchor="w", padx=8)
         self.ivdlg, self.geo0 = None, None
@@ -576,6 +624,15 @@ class App:
         self.card_hint = tk.Label(cb, bg="#fff4d6", fg="#7a4b00", font=("Microsoft YaHei", 9), anchor="w"); self.card_hint.pack(side="left", padx=4)
         self.card_after = self.big
         self.txt = tk.Text(r, font=("Microsoft YaHei", 11), wrap="word", relief="flat"); self.txt.pack(fill="both", expand=True, padx=8, pady=6)
+        # 面试模式的卡片流：每题一张卡（面试官原话小字 + 建议回答大字），新卡追加在下面，旧卡不丢
+        self.cardbox = tk.Text(r, wrap="word", relief="flat", bg="#ffffff", padx=8, pady=4, spacing1=2, cursor="arrow")
+        self.cardbox.tag_config("q", font=("Microsoft YaHei", 10), foreground="#8a6d3b")
+        self.cardbox.tag_config("a", font=("Microsoft YaHei", 15, "bold"), foreground="#1a2b4c")
+        self.cardbox.tag_config("ph", font=("Microsoft YaHei", 12), foreground="#9aa5b5")
+        self.cardbox.tag_config("new", background="#eaf1fb")
+        self.cardbox.tag_config("sep", font=("Microsoft YaHei", 4), foreground="#dde3ea")
+        self.cardbox.bind("<MouseWheel>", lambda e: setattr(self, "user_scroll_t", time.time()))
+        self.cards, self.card_n, self.user_scroll_t = [], 0, 0.0
         self.txt.tag_config("me", foreground="#555"); self.txt.tag_config("other", foreground="#b26a00"); self.txt.tag_config("detail", foreground="#1a2b4c", background="#f2f6ec", lmargin1=12, lmargin2=12); self.txt.tag_config("bot", foreground="#1f4e9c"); self.txt.tag_config("partial", foreground="#aab")
         foot = tk.Frame(r, bg="#f7f9fc"); foot.pack(side="bottom", fill="x", padx=8, pady=(0, 6))
         tk.Label(foot, text="建议戴耳机（外放时也能用，但偶尔会把自己的声音当成你在说话）。默认不录音。", fg="#888", bg="#f7f9fc",
@@ -695,12 +752,116 @@ class App:
                             text="面试模式已开：面试官一说完，建议回答出现在这里，照着念就行。")
             self.ivwarn.pack(fill="x", padx=8, pady=(0, 2), before=self.big)
             self.ivbtn.config(text="■ 结束面试", fg="#c62828"); self.againbtn.pack(side="left", padx=4, after=self.ivbtn)
+            self.forcebtn.pack(side="left", padx=4, after=self.againbtn)
+            self.big.pack_forget(); self.txt.pack_forget()
+            self.cardbox.config(state="normal"); self.cardbox.delete("1.0", "end"); self.cards = []
+            self.cardbox.insert("end", "面试官一问完，建议回答出现在这里；连着问几句也都保留。听完了它还没出，就按 F8 或「出答案」。\n", "ph")
+            self.cardbox.config(state="disabled")
+            self.cardbox.pack(fill="both", expand=True, padx=8, pady=4, after=self.ivwarn)
+            self.hotkey_on()
         else:
             if self.geo0: r.geometry(self.geo0)
             r.title(OWN_TITLES[0])
             self.big.config(font=("Microsoft YaHei", 15, "bold"), wraplength=int(520 * s), text="面试模式已关，又能跟小安说话了。")
-            self.ivwarn.pack_forget(); self.againbtn.pack_forget()
+            self.ivwarn.pack_forget(); self.againbtn.pack_forget(); self.forcebtn.pack_forget(); self.hotkey_off()
+            self.cardbox.pack_forget()
+            self.big.pack(fill="x", padx=8, after=self.bar)
+            self.txt.pack(fill="both", expand=True, padx=8, pady=6, after=self.big)
             self.ivbtn.config(text="🎤 面试模式", fg="#1f4e9c")
+
+    # ----- 卡片流 -----
+    def _card_add(self, q, ans, tag):
+        cb = self.cardbox; cb.config(state="normal")
+        n = self.card_n; self.card_n += 1
+        if not self.cards: cb.delete("1.0", "end")
+        base = cb.index("end-1c")
+        parts = [("面试官：", "q"), (q, "q"), ("\n", ""), (ans, (tag, "new")), ("\n", ""), ("────────\n", "sep")]
+        offs, o = [], 0
+        for txt, tg in parts:
+            offs.append(o); cb.insert("end", txt, tg); o += len(txt)
+        mk = lambda name, off, g: (cb.mark_set("%s%d" % (name, n), "%s+%dc" % (base, off)), cb.mark_gravity("%s%d" % (name, n), g))
+        mk("cs", 0, "left"); mk("qs", offs[1], "left"); mk("qe", offs[2], "right"); mk("as", offs[3], "left"); mk("ae", offs[4], "right"); mk("ce", o, "left")
+        for c in self.cards: cb.tag_remove("new", "as%d" % c["n"], "ae%d" % c["n"])
+        cb.config(state="disabled")
+        card = {"n": n, "q": q, "cid": None, "sent": False, "t": time.time()}
+        self.cards.append(card); self._card_scroll(card)
+        return card
+
+    def _card_replace(self, card, which, text, tags):
+        cb = self.cardbox; cb.config(state="normal")
+        n = card["n"]; cb.delete("%ss%d" % (which, n), "%se%d" % (which, n)); cb.insert("%ss%d" % (which, n), text, tags)
+        cb.config(state="disabled")
+
+    def _card_scroll(self, card):
+        """新卡出现：上一张还留在顶上 6 秒（老板可能正念着），之后再翻到新卡；老板自己滚过就不抢。"""
+        cb, i = self.cardbox, self.cards.index(card)
+        if time.time() - self.user_scroll_t < 8: return
+        prev = self.cards[i - 1] if i > 0 else None
+        cb.yview("cs%d" % (prev or card)["n"])
+        if prev:
+            def later(n=card["n"]):
+                if time.time() - self.user_scroll_t >= 8 and self.cards and self.cards[-1]["n"] == n: cb.yview("cs%d" % n)
+            self.root.after(6000, later)
+
+    def card_q(self, text):
+        text = text.replace("（老板打字补充）", "（你打的字）", 1)
+        open_ = [c for c in self.cards if not c["sent"] and c["cid"] is None]
+        if open_:
+            c = open_[-1]; c["q"] += " " + text; self._card_replace(c, "q", c["q"], "q")
+        else:
+            self._card_add(text, "（在听…）", "ph")
+
+    def card_sent(self):
+        for c in self.cards:
+            if not c["sent"] and c["cid"] is None:
+                c["sent"] = True; self._card_replace(c, "a", "（在想…）", ("ph", "new"))
+
+    def card_drop(self, fail=False):
+        for c in [c for c in self.cards if not c["sent"] and c["cid"] is None]:
+            if fail: self._card_replace(c, "a", "（大脑没连上，这题没发出去）", ("ph",)); c["sent"] = True; continue
+            cb = self.cardbox; cb.config(state="normal"); cb.delete("cs%d" % c["n"], "ce%d" % c["n"]); cb.config(state="disabled")
+            self.cards.remove(c)
+
+    def card_start(self, cid, q):
+        """一题开始出字：认领等着的卡（大脑把连着问的几句合成一题时，几张卡合成一张）。"""
+        wait = [c for c in self.cards if c["cid"] is None and c["sent"]]
+        nq = norm(q)
+        mine = [c for c in wait if norm(c["q"]) and norm(c["q"]) in nq] or wait[:1]
+        if not mine:
+            c = self._card_add(q or "（继续）", "", "a"); c["sent"] = True; mine = [c]
+        head = mine[0]
+        for c in mine[1:]:
+            head["q"] += " / " + c["q"]
+            cb = self.cardbox; cb.config(state="normal"); cb.delete("cs%d" % c["n"], "ce%d" % c["n"]); cb.config(state="disabled")
+            self.cards.remove(c)
+        if len(mine) > 1: self._card_replace(head, "q", head["q"], "q")
+        head["cid"] = cid
+
+    def card_set(self, cid, text):
+        for c in self.cards:
+            if c["cid"] == cid:
+                tags = ("a", "new") if c is self.cards[-1] or not any(x["cid"] is not None for x in self.cards[self.cards.index(c) + 1:]) else ("a",)
+                self._card_replace(c, "a", SENS_RE.sub(r"\1***", text.strip()), tags); return
+
+    def hotkey_on(self):
+        """全局快捷键 F8 = 出答案（只在面试模式里占用 F8）。"""
+        if getattr(self, "hk_tid", None): return
+        def run():
+            import ctypes, ctypes.wintypes as wt
+            u, k = ctypes.windll.user32, ctypes.windll.kernel32
+            self.hk_tid = k.GetCurrentThreadId()
+            if not u.RegisterHotKey(None, 0xC0C, 0x4000, 0x77):
+                logf("voicemate F8 注册失败（可能被别的程序占用）"); self.ev.put(("status", "F8 被别的程序占用了，用窗口上的「出答案」按钮")); self.hk_tid = None; return
+            msg = wt.MSG()
+            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312: self.ev.put(("force", None))
+            u.UnregisterHotKey(None, 0xC0C)
+        if not DRY: threading.Thread(target=run, daemon=True).start()
+
+    def hotkey_off(self):
+        tid, self.hk_tid = getattr(self, "hk_tid", None), None
+        if tid:
+            import ctypes; ctypes.windll.user32.PostThreadMessageW(tid, 0x0012, 0, 0)
 
     def vp_check(self):
         """老板的声纹登记好以前，一直挂着红色提示。"""
@@ -797,6 +958,13 @@ class App:
                 elif k == "confirm": self.show_card(p)
                 elif k == "card_done": self.card_done(p)
                 elif k == "actlog": self.actlog = p; self.fill_log()
+                elif k == "card_q": self.card_q(p)
+                elif k == "card_sent": self.card_sent()
+                elif k == "card_drop": self.card_drop()
+                elif k == "card_fail": self.card_drop(fail=True)
+                elif k == "card_start": self.card_start(*p)
+                elif k == "card": self.card_set(*p)
+                elif k == "force": self.core.force()
                 elif k == "iv_q":
                     if (p[1] or {}).get("level") == "typed": self.line("me", p[0].replace("（老板打字补充）", "", 1), p[1])
                     else: self.line("iv", *p)
@@ -893,6 +1061,8 @@ def ivtest(enroll_wav, mic_wav, lb_wav=None):
         if k == "iv_q": q_t[0] = lv[0]; print("面试官：", p[0])
         elif k == "me": print("老板（%s %.2f）：" % (p[1].get("level"), p[1].get("score") or 0), p[0])
         elif k == "iv_side": print("（麦克风里的别人，忽略）", p[0])
+        elif k == "card_start": print("  ▶ 新卡（回答这些问题）:", p[1])
+        elif k == "card_drop": print("  （纯附和，不出卡）")
         elif k == "reply_done": print("  建议回答：", p.replace("\n", " ⏎ "))
         elif k == "latency_iv":
             tot = time.time() - q_t[0]; lats.append((tot, p)); print("   面试官说完→出字 %.2fs（识别出句→出字 %.2fs）" % (tot, p))
@@ -997,9 +1167,11 @@ if __name__ == "__main__":
                         if wd.winfo_class() == "Button" and wd.cget("text") == "开始面试": wd.invoke(); break
                     logf("voicemate ivdry", "开始后 标题", app.root.title(), "窗口", app.root.geometry(), "面试中", bool(app.core.iv))
                     app.root.after(4000, lambda: (app.entry.insert("1.0", "你为什么想做量化研究？"), app.send_text()))
-                    app.root.after(14000, iv_end)
+                    app.root.after(5500, lambda: (app.entry.insert("1.0", "那你说说什么是 IC？"), app.send_text()))
+                    app.root.after(7000, lambda: (app.entry.insert("1.0", "好的"), app.send_text()))
+                    app.root.after(16000, iv_end)
                 def iv_end():
-                    logf("voicemate ivdry", "大字", app.big.cget("text").replace("\n", "⏎")[:150])
+                    logf("voicemate ivdry", "卡片数", len(app.cards), "卡片流:", app.cardbox.get("1.0", "end").replace("\n", "⏎")[:600])
                     app.iv_toggle(); logf("voicemate ivdry", "结束后 标题", app.root.title(), "面试中", bool(app.core.iv))
                 app.root.after(6000, iv_open)
             else:

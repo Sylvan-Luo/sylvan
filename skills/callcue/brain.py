@@ -115,7 +115,8 @@ VI_PROMPT = """你是老板的“面试提词器”。老板正在参加求职�
 - 需要想一想的难题：第一行以“这个问题我理一下思路，”开头，再接结论。
 - 面试官在寒暄、介绍公司或岗位、陈述：给一句得体的简短回应，必要时加一个可以问的问题，不写要点。
 - 面试官问“你有什么想问我们的”：给 2–3 个可以问的问题。
-- 面试官明显只说了半句：只输出“（等他说完）”。
+- 面试官只说了一个词或短语（如“Triton？”“autotune 呢？”“具体说说”“支持向量机”）：当成在问这个，结合上下文直接答，不要等。
+- 新的面试记录里有两三个问题（面试官连着问）：第一行一句话把几问都接住，下面按“第一问：…”“第二问：…”分点答，每问一两行，总共不超过 6 行。
 - 跟着上下文走：“我：”开头的行是老板已经说过的话，不要重复他讲过的内容；面试官追问就接着之前的回答往深里说。
 - 绝不编造：只用下面简历和背景资料里的经历、项目、数字、时间、公司名；资料里没有的，诚实说没做过或不熟，再说相关能力或打算怎么学。
 - 薪资、到岗时间、实习时长、每周天数、能否全职、手上其他 offer 等要老板自己定的：给稳妥说法（如“这个我想先多了解一下岗位安排，再跟您确认”），不给具体数字或承诺。
@@ -182,10 +183,18 @@ def clean_env():
             env.pop(k)
     return env
 
+import itertools
+CALL_SERIAL = itertools.count(1)
+
 class Call:
     """一通电话：一个常驻 claude 进程 + 待发送的通话记录。"""
     def __init__(self, send, mode, background, model):
-        self.send, self.mode, self.model = send, mode, model
+        self.mode, self.model = mode, model
+        self.serial = next(CALL_SERIAL)
+        async def send_tagged(m, _raw=send):
+            if m.get("t", "").startswith("cue_"): m["call"] = self.serial
+            await _raw(m)
+        self.send = send_tagged
         cfg = load_cfg()
         prof = read_files(cfg, "profile_files", mode)
         rules = read_files(cfg, "rules_files", mode)      # 客户沟通：client-comm 的 outsourcing.md
@@ -311,10 +320,13 @@ class Call:
                     self.req = None
                     await self._ask(msg)
                     continue
+                if self.mode in ("vinterview", "interview") and not self.again and not any(l.startswith(("面试官：", "对方：")) for l in lines):
+                    self.pending = lines + self.pending; break      # 只有老板自己的话：记着，等对方下一句一起交给模型，不单独出一条
                 msg = ""
                 if lines:
                     msg += ("【新的面试记录】\n" if self.mode == "vinterview" else "【新的通话记录】\n") + "\n".join(lines) + "\n\n"
-                q = "".join(l[l.index("：") + 1:] for l in lines if l.startswith(("面试官：", "对方：")))
+                qs = [l[l.index("：") + 1:] for l in lines if l.startswith(("面试官：", "对方："))]
+                q = "".join(qs); self.cue_q = " / ".join(qs)
                 if self.mode in ("vinterview", "interview") and q and ia and not getattr(self, "blocked", False):
                     try: msg += "【这题的提示材料】\n" + ia.as_text(ia.context(q, self.role)) + "\n\n"
                     except Exception as e: log("ia context fail", e)
@@ -370,7 +382,7 @@ class Call:
         self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": msg}}, ensure_ascii=False) + "\n").encode())
         await self.proc.stdin.drain()
         if not silent:
-            await self.send({"t": "cue_start", "id": cid, "kind": self.kind})
+            await self.send({"t": "cue_start", "id": cid, "kind": self.kind, "q": getattr(self, "cue_q", "")})
         while True:
             line = await asyncio.wait_for(self.proc.stdout.readline(), 60)
             if not line:
@@ -458,6 +470,7 @@ class Brain:
                         call.request("【面试开始】")
                     else:
                         call.busy = True; loop.create_task(call.warm())
+                    await send({"t": "started", "call": call.serial, "mode": call.mode})
                     await send({"t": "status", "msg": "大脑就绪" + ("" if self.asr.ready else "（识别模型加载中）")})
                 elif t == "audio" and call:
                     who, seg = m.get("who", "other"), m.get("seg")

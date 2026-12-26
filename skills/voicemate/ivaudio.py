@@ -43,9 +43,32 @@ def sil(sec): return np.zeros(int(16000 * sec), np.int16)
 def save(path, a):
     w = wave.open(path, "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(a.astype(np.int16).tobytes()); w.close()
 
+# 老板 12-26 实测反馈后的场景：连问三句、一个词的追问、带停顿的长问题、纯附和、答案还在出时又问一句
+TALK2 = [("i", ["你先简单介绍一下自己。", "你为什么想来我们组？", "还有，你最近在读什么论文？"], 0.35, 7.0),
+         ("b", ["好的，我叫老板，（学校院系）大三，主要对GPU算子和自我改进感兴趣。"], 0, 1.5),
+         ("i", ["Triton？"], 0, 5.0),
+         ("i", ["那你说一下，", "注意力机制里为什么要除以根号d？"], 1.0, 6.0),
+         ("i", ["好的。"], 0, 4.0),
+         ("i", ["嗯，明白。"], 0, 4.0),
+         ("i", ["什么是卷积神经网络？"], 0, 1.8),
+         ("i", ["那池化层是干嘛的？"], 0, 6.0),
+         ("i", ["具体说说"], 0, 6.0)]
+
+def talk2(key, out):
+    seq = [sil(1.0)]
+    for who, sents, pause, gap in TALK2:
+        v = IVR if who == "i" else BOSS
+        for k, t in enumerate(sents):
+            seq.append(synth(key, v, t))
+            if k < len(sents) - 1: seq.append(sil(pause))
+        seq.append(sil(gap))
+    save(os.path.join(out, "talk2.wav"), np.concatenate(seq))
+
 if __name__ == "__main__":
     out = sys.argv[1]; os.makedirs(out, exist_ok=True)
     key = read_cred("callcue-dashscope")
+    if "--talk2" in sys.argv:
+        talk2(key, out); print("ok talk2"); sys.exit(0)
     save(os.path.join(out, "enroll.wav"), np.concatenate([np.concatenate([synth(key, BOSS, t), sil(0.6)]) for t in ENROLL]))
     off, lb, onm = [sil(1.0)], [sil(1.0)], [sil(1.0)]
     for who, t in TALK:
