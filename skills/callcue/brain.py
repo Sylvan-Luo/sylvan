@@ -14,7 +14,7 @@
   {"t":"cue_start","id"} {"t":"cue_delta","id","d"} {"t":"cue_end","id","first_ms","total_ms"}
   {"t":"status","msg"} {"t":"err","msg"}
 """
-import asyncio, base64, json, os, re, signal, sys, threading, time, queue
+import asyncio, base64, json, os, re, signal, subprocess, sys, threading, time, queue
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mock
@@ -106,6 +106,55 @@ MODES = {
               "多问需求（规则第 2 节，一次只问 1–2 个）。称呼“X总/X经理/X老师”，全程用“您”。",
 }
 
+VI_PROMPT = """你是老板的“面试提词器”。老板正在参加求职面试（线下面对面或线上视频），你根据面试记录，写出他下一句可以照着念的回答。回答只显示在他的屏幕上，不会被念出来。
+输出格式（严格遵守；不用 markdown 符号，不写 ** # 、不加引号和前缀）：
+第一行：核心回答，1–2 句口语，能直接念（一般不超过 60 字）。
+接着最多 4 行要点（宁少勿多），每行以“· ”开头，每条不超过 20 字，是他展开时看的关键词（例子、数字、步骤）。
+- 自我介绍：第一行可放宽到 100 字，要点不超过 3 条。
+- 技术题：第一行一句话给结论或思路，要点写思路步骤、关键公式。算法题：第一行“我的思路是……”，要点按步骤写解法，最后一条写复杂度。
+- 需要想一想的难题：第一行以“这个问题我理一下思路，”开头，再接结论。
+- 面试官在寒暄、介绍公司或岗位、陈述：给一句得体的简短回应，必要时加一个可以问的问题，不写要点。
+- 面试官问“你有什么想问我们的”：给 2–3 个可以问的问题。
+- 面试官明显只说了半句：只输出“（等他说完）”。
+- 跟着上下文走：“我：”开头的行是老板已经说过的话，不要重复他讲过的内容；面试官追问就接着之前的回答往深里说。
+- 绝不编造：只用下面简历和背景资料里的经历、项目、数字、时间、公司名；资料里没有的，诚实说没做过或不熟，再说相关能力或打算怎么学。
+- 薪资、到岗时间、实习时长、每周天数、能否全职、手上其他 offer 等要老板自己定的：给稳妥说法（如“这个我想先多了解一下岗位安排，再跟您确认”），不给具体数字或承诺。
+- 识别文字可能有错别字、同音字或断句不全，按语义理解。
+- 面试官用英文问，就用英文答（格式不变）。
+- 归属照实：借助 AI 或队友完成的部分照实说，不说“独立开发”“自研”；简历措辞和档案冲突时以档案为准。
+- 面试官问有没有用 AI、是不是在看稿：不编否认的话，只输出“（这个请你自己如实回答）”。
+- 每题附的【这题的提示材料】里有打磨过的回答就优先用它，按现场问法改口；标「待老板确认」的内容不讲。"""
+
+try:                                               # 后勤「面试问答」的档案检索（a9013aa8 维护，只读调用）
+    sys.path.insert(0, str(Path.home() / "tools/interview-answer")); import ia
+except Exception as _e:
+    ia = None
+
+def vi_role(t):
+    if re.search(r"量化|因子|期权|衍生品|CTA|alpha|交易|金融工程|多因子", t, re.I): return "quant"
+    if re.search(r"科研|导师|研究院|实验室|课题|PhD|硕博|研究助理", t, re.I): return "research"
+    if re.search(r"AI|大模型|LLM|算法|机器学习|深度学习|开发|工程师|数据|NLP|CV", t, re.I): return "ai"
+    return "general"
+
+RESUME_MAIN = "通用简历"
+def vi_resumes():
+    d = Path.home() / "data/internship/cv/out"
+    return [RESUME_MAIN] + (sorted(f.stem for f in d.glob("*.pdf")) if d.exists() else [])
+
+def vi_resume_text(name):
+    """简历文字：通用简历读 md；定制简历从 cv/out 的 PDF 抽字（用 pdf 环境的 fitz）。"""
+    if not name or name == RESUME_MAIN:
+        return ""                                  # 通用简历已在 profile_files 里
+    f = Path.home() / "data/internship/cv/out" / (name + ".pdf")
+    if not f.exists() or "/" in name: return ""
+    try:
+        r = subprocess.run([str(Path.home() / ".venvs/pdf/bin/python"), "-I", "-c",
+                            "import sys,fitz;print('\\n'.join(p.get_text() for p in fitz.open(sys.argv[1])))", str(f)],
+                           capture_output=True, text=True, timeout=20)
+        return r.stdout[:8000]
+    except Exception as e:
+        log("resume read fail", e); return ""
+
 def read_files(cfg, key, mode):
     out = []
     for p in cfg.get(key, {}).get(mode, []):
@@ -148,6 +197,27 @@ class Call:
                 log("pick_set fail", e); direction, self.questions = "", mock.pick(mock.load_bank(cfg), jd, 6)
              self.system = mock.build_system(jd, self.questions, direction, cfg.get("mock_minutes", 10))
              log("mock start", [q["title"] for q in self.questions])
+        elif mode == "vinterview":             # voicemate 面试模式：只在屏幕上出回答，不念
+            try: opt = json.loads(background) if background.strip().startswith("{") else {"note": background}
+            except Exception: opt = {"note": background}
+            self.model = cfg.get("vinterview_model", cfg.get("assistant_model", model))
+            jd = (mock.read_jd(cfg, opt.get("jd", "")) if opt.get("jd") else "") or ""
+            jd = (jd + "\n" + opt.get("jd_text", "")).strip()
+            resume = vi_resume_text(opt.get("resume", ""))
+            note = opt.get("note", "")
+            self.role = vi_role(opt.get("jd", "") + "\n" + jd)
+            self.blocked = bool(ia and ia.blocked(note + "\n" + opt.get("jd_text", "")))
+            if ia:                                  # 面试档案（经历、归属、打磨过的回答）代替旧简历文件
+                prof = ia.system(self.role, note)
+            else:
+                prof = read_files(cfg, "profile_files", "interview")
+            lt = time.localtime(); grade = lt.tm_year - 2024 + (1 if lt.tm_mon >= 9 else 0)
+            self.system = prof if self.blocked else (VI_PROMPT + "\n\n今天是 %s。老板 2024 年 9 月入学北大本科，现在读大%s（说年级以这里为准，资料里的年级可能是旧的）。" % (time.strftime("%Y-%m-%d"), "一二三四五"[max(0, min(grade, 5) - 1)]) +
+                           ("\n\n【岗位 JD】\n" + jd[:6000] if jd else "") +
+                           ("\n\n【老板的补充说明（面试前填写）】\n" + opt["note"].strip() if opt.get("note", "").strip() else "") +
+                           ("\n\n【这次投的定制简历（只能用这里和下面资料里有的事实）】\n" + resume if resume else "") +
+                           ("\n\n【老板的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
+            log("vinterview start", self.role, "blocked" if self.blocked else "", "ia" if ia else "no-ia", opt.get("jd", ""), "jd_text", len(opt.get("jd_text", "")), "resume", opt.get("resume", ""), len(resume))
         else:
           self.system = (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
                        ("\n\n【客户沟通规则（必须遵守）】\n" + rules if rules else "") +
@@ -188,7 +258,7 @@ class Call:
         if self.mode == "mock":               # 模拟面试：只记下候选人的话，等客户端说“答完了”再让面试官开口
             if who == "me": self.pending.append("候选人：" + text)
             return
-        self.pending.append(("对方：" if who == "other" else "我：") + text)
+        self.pending.append(("面试官：" if self.mode == "vinterview" else "对方：") + text if who == "other" else "我：" + text)
         if who == "other" and not self.paused:
             self.kick()
 
@@ -226,9 +296,13 @@ class Call:
                     continue
                 msg = ""
                 if lines:
-                    msg += "【新的通话记录】\n" + "\n".join(lines) + "\n\n"
+                    msg += ("【新的面试记录】\n" if self.mode == "vinterview" else "【新的通话记录】\n") + "\n".join(lines) + "\n\n"
+                q = "".join(l[4:] for l in lines if l.startswith("面试官："))
+                if self.mode == "vinterview" and q and ia and not getattr(self, "blocked", False):
+                    try: msg += "【这题的提示材料】\n" + ia.as_text(ia.context(q, self.role)) + "\n\n"
+                    except Exception as e: log("ia context fail", e)
                 msg += ("上一句台词换一个说法（换个角度，同样简短）。" if self.again and not lines
-                        else "请写出我接下来要说的话。")
+                        else "请按格式给出我接下来的回答。" if self.mode == "vinterview" else "请写出我接下来要说的话。")
                 self.again = False
                 await self._ask(msg)
         except Exception as e:
@@ -361,6 +435,8 @@ class Brain:
                     if call: call.close()
                     call = Call(send, m.get("mode", "interview"), m.get("background", ""), m.get("model") or self.model)
                     await call.ensure()
+                    if getattr(call, "blocked", False):
+                        await send({"t": "status", "msg": "补充说明里写了这场不许用外部辅助：面试模式不出实时答案，只能赛前练。"})
                     if call.mode == "mock":
                         call.request("【面试开始】")
                     else:
@@ -381,6 +457,8 @@ class Brain:
                     self.asr.submit(pcm, done)
                 elif t == "text" and call and m.get("text"):
                     call.add(m.get("who", "other"), m["text"], m.get("spk"))
+                elif t == "vi_opts":
+                    await send({"t": "vi_opts", "jds": mock.list_jds(load_cfg()), "resumes": vi_resumes()})
                 elif t == "jds":
                     await send({"t": "jds", "list": mock.list_jds(load_cfg())})
                 elif t in ("turn", "report") and call:   # 等前面排队的识别做完，回答才完整

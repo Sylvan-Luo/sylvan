@@ -10,6 +10,7 @@ import callcue as cc
 from callcue import CONF, logf, read_cred, BrainLink, AliyunASR, capture
 
 VOICE = os.environ.get("VOICEMATE_VOICE", "longanwen_v3")
+IV_MODEL = "claude-sonnet-5-5"            # 面试模式出回答用的模型（先求快）
 TTS_SR = 24000
 TTS_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 CONF["silence"] = 0.5                     # 停顿 0.5 秒算说完一句
@@ -190,7 +191,7 @@ def utter_audio(frames):
         if len(seg) >= 16000 * 1.5: return seg[-16000 * 10:]
     return a[-int(16000 * 2.5):]
 
-OWN_TITLES = ("语音助理 小安（voicemate）", "小安执行过的动作")
+OWN_TITLES = ("语音助理 小安（voicemate）", "小安执行过的动作", "面试提词（小安不出声）", "面试模式：开始前填一下")
 
 def _target_window():
     """老板正在看的窗口：前台窗口；前台是小安自己时，按 Z 序找下一个可见的普通窗口。"""
@@ -300,8 +301,10 @@ class Core:
         self.t_user_end, self.t_first_audio = None, None
         self.link = BrainLink(self.on_brain, lambda s: ui("status", s))
         self.backlog = []
+        self.mute_flag = mute
+        self.iv, self.lb, self.t_q_end = None, None, None     # 面试模式：设置、线上面试的电脑声音识别、面试官说完的时刻
         def on_conn():
-            self.link.send({"t": "start", "mode": "assistant", "background": "client=" + ("dry" if DRY or mute else "main")})
+            self.link.send(self._start_msg())
             self.ui("ready", None)     # 同一条连接按顺序处理：start 之后的话大脑会排在预热后面，不用再干等
             for t in self.backlog: self.link.send({"t": "text", "who": "me", "text": t})
             self.backlog = []
@@ -310,6 +313,84 @@ class Core:
         self.spk = Speakers()
         self.ubuf, self.enrolling, self.enroll_buf = [], False, []
         self.show = ""
+
+    def _start_msg(self):
+        if self.iv:
+            return {"t": "start", "mode": "vinterview", "background": json.dumps(self.iv["opts"], ensure_ascii=False), "model": IV_MODEL}
+        return {"t": "start", "mode": "assistant", "background": "client=" + ("dry" if DRY or self.mute_flag else "main")}
+
+    # ----- 面试模式：小安不出声，只在屏幕上出回答 -----
+    def start_interview(self, opts, online, capture_lb=True):
+        self.interrupt("")
+        self.iv = {"opts": opts, "online": online}
+        logf("voicemate 面试模式 开", "线上" if online else "线下", opts.get("jd", ""), opts.get("resume", ""))
+        self.link.send(self._start_msg())
+        if online and not self.lb:
+            stop = threading.Event()
+            asr2 = AliyunASR(self.key, self._iv_partial, self._iv_question,
+                             lambda st: self.ui("status", "电脑声音识别：" + st))
+            def sink(frame, info):
+                if info is not None: self.ui("status", "听电脑播放的声音：" + info); return
+                if self.listen_ok(): asr2.feed(frame)
+            if capture_lb: threading.Thread(target=capture, args=("other", sink, stop), daemon=True).start()
+            self.lb = (stop, asr2)
+
+    def stop_interview(self):
+        logf("voicemate 面试模式 关")
+        self.iv = None
+        if self.lb: self.lb[0].set(); self.lb[1].stop.set(); self.lb = None
+        self.link.send(self._start_msg())
+
+    listen_ok = staticmethod(lambda: True)       # 界面把“暂停聆听”接进来
+
+    IV_HOLD = 0.45            # 面试官一句说完后再等这么久：他接着说（中间换气被切成两句）就合成一题，免得对半句话出回答
+
+    def _iv_partial(self, text):
+        if not text: return
+        if getattr(self, "iv_buf", None): logf("voicemate 面试 partial 推迟发题", text[:20])
+        self._iv_cancel(2.5); self.ui("partial", ("面试官", text))
+
+    def _iv_cancel(self, later=None):
+        t = getattr(self, "iv_timer", None)
+        if t: t.cancel(); self.iv_timer = None
+        if later and getattr(self, "iv_buf", None):     # 有人又开口了，先不发；万一只是杂音没出句，过一会儿照发
+            self.iv_timer = threading.Timer(later, self._iv_flush); self.iv_timer.daemon = True; self.iv_timer.start()
+
+    def _iv_question(self, text, spk=None, now=False):
+        text = (text or "").strip()
+        if not text or not self.iv: return
+        self.ui("iv_q", (text, spk))
+        self.iv_buf = getattr(self, "iv_buf", []) + [text]
+        self.t_q_end = time.time()
+        self._iv_cancel()
+        if now: return self._iv_flush()
+        self.iv_timer = threading.Timer(self.IV_HOLD, self._iv_flush); self.iv_timer.daemon = True; self.iv_timer.start()
+
+    ACK = re.compile(r"^(好的?|嗯+|对|是的?|行|明白了?|了解|ok|okay|哦+|噢+)+$", re.I)
+
+    def _iv_flush(self):
+        self.iv_timer = None
+        buf, self.iv_buf = getattr(self, "iv_buf", []), []
+        q = "".join(buf).strip()
+        if not q or not self.iv: return
+        logf("voicemate 面试 发题 距出句 %.2fs" % (time.time() - (self.t_q_end or time.time())), q[:30])
+        if self.ACK.match(norm(q)):                 # 面试官只说了“好的/嗯”：不出回答，等他下一句
+            self.t_q_end = None; return
+        if not self.link.send({"t": "text", "who": "other", "text": q}):
+            self.ui("status", "大脑还没连上，这句没送出去")
+
+    def _iv_mic(self, text):
+        """面试模式下麦克风的一句话：认出是老板 → 他在作答（记进上下文）；不是老板 → 面试官在问（线上面试时面试官走电脑声音，麦克风里别人的声音不重复算）。"""
+        frames, self.ubuf = self.ubuf, []
+        try: spk = self.spk.identify(utter_audio(frames))
+        except Exception as e: logf("声纹识别失败", repr(e)); spk = {"level": "stranger", "name": "没认出", "score": None}
+        if spk.get("level") in ("boss", "maybe"):
+            if getattr(self, "iv_buf", None): self._iv_cancel(); self._iv_flush()     # 他开始答了：先把攒着的题发出去
+            self.ui("me", (text, spk)); self.link.send({"t": "text", "who": "me", "text": text, "spk": spk})
+        elif self.iv["online"]:
+            self.ui("iv_side", (text, spk))
+        else:
+            self._iv_question(text, spk)
 
     # ----- 听 -----
     def feed(self, frame):
@@ -336,10 +417,14 @@ class Core:
     def on_partial(self, text):
         if not text or self.is_echo(text): return
         if self.player.playing or self.tts: self.interrupt("你一开口我就停", text)
-        self.ui("partial", text)
+        if self.iv and not self.iv["online"]: self._iv_cancel(2.5)      # 线下：麦克风又有人开口，先别急着发题
+        self.ui("partial", ("听到" if self.iv else "我", text))
 
     def on_final(self, text):
         text = text.strip()
+        if self.iv:
+            if text: self._iv_mic(text)
+            return
         if not text or self.is_echo(text): return
         if self.player.playing or self.tts: self.interrupt("", text)
         self.t_user_end, self.t_first_audio = time.time(), None
@@ -358,6 +443,8 @@ class Core:
         if self.player.playing or self.tts: self.interrupt("", "")
         self.t_user_end, self.t_first_audio = time.time(), None
         spk = {"level": "typed", "name": OWNER}
+        if self.iv:                                   # 面试中打字：当成要提词器回答的问题/提示
+            return self._iv_question("（老板打字补充）" + text, spk)
         self.ui("me", (text, spk))
         if not self.link.send({"t": "text", "who": "me", "text": text, "spk": spk}):
             self.ui("status", "大脑还没连上，这句没发出去"); return
@@ -378,7 +465,10 @@ class Core:
     def on_brain(self, m):
         t = m.get("t")
         if t in ("cue_start", "cue_end"): logf("voicemate", t, m.get("id"), "dropped" if m.get("id") in self.drop else "")
-        if t == "cue_start":
+        if t == "cue_start" and self.iv:
+            self.cue_id, self.reply, self.show = m["id"], "", ""
+            self.player.stop(); self.tts = None
+        elif t == "cue_start":
             self.cue_id, self.reply, self.show = m["id"], "", ""
             self.player.stop(); gen = self.player.gen
             for _ in range(40):                       # 预建的连接最多再等 0.4 秒
@@ -395,7 +485,10 @@ class Core:
         elif t == "cue_delta" and m["id"] not in self.drop:
             self.reply += m["d"]; self.spoken = self.reply
             self.show += m.get("show", m["d"])
-            if self.tts and m["d"]: self.tts.feed(m["d"])
+            if self.iv and self.t_q_end and self.show.strip():
+                lat, self.t_q_end = time.time() - self.t_q_end, None
+                logf("voicemate 面试 latency 面试官说完→出字 %.2fs" % lat); self.ui("latency_iv", lat)
+            if self.tts and m["d"] and not self.iv: self.tts.feed(m["d"])
             self.ui("reply", self.show)
         elif t == "cue_end" and m["id"] not in self.drop:
             if self.tts: self.tts.finish(); self.tts = None
@@ -406,6 +499,7 @@ class Core:
         elif t == "screen_req": threading.Thread(target=self._shot, daemon=True).start()
         elif t == "browser_req": threading.Thread(target=self._browser, daemon=True).start()
         elif t == "actlog": self.ui("actlog", m.get("items") or [])
+        elif t == "vi_opts": self.ui("vi_opts", m)
         elif t == "status": self.ui("status", m["msg"])
         elif t == "err": self.ui("status", "出错：" + m["msg"])
 
@@ -456,6 +550,11 @@ class App:
         bar = tk.Frame(r, bg="#f7f9fc"); bar.pack(fill="x", padx=8, pady=6)
         self.btn = tk.Button(bar, text="⏸ 暂停聆听", command=self.toggle, width=10); self.btn.pack(side="left")
         tk.Button(bar, text="■ 别说了", command=lambda: self.core.interrupt("已停"), width=8).pack(side="left", padx=4)
+        self.ivbtn = tk.Button(bar, text="🎤 面试模式", command=self.iv_toggle, width=10, fg="#1f4e9c"); self.ivbtn.pack(side="left", padx=4)
+        self.againbtn = tk.Button(bar, text="换个说法", command=lambda: self.core.link.send({"t": "again"}), width=8)
+        self.ivwarn = tk.Label(r, text="⚠ 面试模式：小安不出声，只在这里出字。线上面试共享屏幕时，对方会看到这个窗口。", fg="#c62828", bg="#fde7e7",
+                               font=("Microsoft YaHei", 9, "bold"), anchor="w", padx=8)
+        self.ivdlg, self.geo0 = None, None
         tk.Checkbutton(bar, text="保存文字记录", variable=self.save, bg="#f7f9fc").pack(side="left", padx=6)
         tk.Button(bar, text="动作记录", command=self.show_log, width=8).pack(side="right")
         tk.Button(bar, text="登记声纹", command=self.enroll_dialog, width=8).pack(side="right", padx=4)
@@ -498,6 +597,7 @@ class App:
         self.status = tk.Label(foot, text="", fg="#555", bg="#f7f9fc", font=("Microsoft YaHei", 9), anchor="w"); self.status.pack(fill="x")
         self.lat = ""
         self.core = Core(lambda k, p: self.ev.put((k, p)), mute=DRY)
+        self.core.listen_ok = lambda: self.listening
         self.stop_cap = threading.Event()
         def sink(frame, info):
             if info is not None: self.ev.put(("status", "麦克风：" + info)); return
@@ -523,14 +623,84 @@ class App:
 
     def line(self, who, text, spk=None):
         if self.txt.tag_ranges("partial"): self.txt.delete("partial.first", "partial.last")
-        head = (self.label(spk) if who == "me" else "小安") + "："
-        tag = "bot" if who != "me" else ("me" if (spk or {}).get("level") in (None, "unenrolled", "boss", "typed") else "other")
+        head = (self.label(spk) if who == "me" else "面试官" if who == "iv" else "建议回答" if self.core.iv else "小安") + "："
+        tag = "other" if who == "iv" else "bot" if who != "me" else ("me" if (spk or {}).get("level") in (None, "unenrolled", "boss", "typed") else "other")
         text = SENS_RE.sub(r"\1***", text)        # 网址里的登录凭证参数不显示、不存
         self.txt.insert("end", head + text + "\n", tag); self.txt.see("end")
         if self.save.get():
             os.makedirs(REC_DIR, exist_ok=True)
             with open(os.path.join(REC_DIR, time.strftime("%Y%m%d") + ".txt"), "a", encoding="utf-8") as f:
                 f.write(time.strftime("%H:%M:%S ") + head + text + "\n")
+
+    # ----- 面试模式 -----
+    def iv_toggle(self):
+        if self.core.iv:
+            self.core.stop_interview(); self.iv_layout(False); return
+        if self.ivdlg is not None and self.ivdlg.winfo_exists():
+            self.ivdlg.lift(); return
+        self.iv_dialog()
+
+    def iv_dialog(self):
+        tk = self.tk
+        from tkinter import ttk
+        w = self.ivdlg = tk.Toplevel(self.root); w.title("面试模式：开始前填一下"); w.attributes("-topmost", True); w.configure(bg="#f7f9fc")
+        f = ("Microsoft YaHei", 10)
+        def lab(t): tk.Label(w, text=t, bg="#f7f9fc", font=f, anchor="w").pack(fill="x", padx=10, pady=(6, 0))
+        lab("岗位 / JD（可选预置的，也可以在下面贴 JD 原文）：")
+        self.iv_jd = ttk.Combobox(w, values=["（不选）"], state="readonly", font=f); self.iv_jd.current(0); self.iv_jd.pack(fill="x", padx=10)
+        jdt = tk.Text(w, height=5, font=f, wrap="word", relief="solid", bd=1); jdt.pack(fill="x", padx=10, pady=(4, 0))
+        lab("用哪份简历（投这个岗位时发的那份）：")
+        self.iv_cv = ttk.Combobox(w, values=["通用简历"], state="readonly", font=f); self.iv_cv.current(0); self.iv_cv.pack(fill="x", padx=10)
+        lab("补充说明（公司、第几轮、想重点讲的经历等，可不填）：")
+        note = tk.Text(w, height=3, font=f, wrap="word", relief="solid", bd=1); note.pack(fill="x", padx=10)
+        online = tk.BooleanVar(value=False)
+        lab("面试形式：")
+        tk.Radiobutton(w, text="线下面对面（只用麦克风；认出是你就当你在答，别人的声音当面试官提问）", variable=online, value=False, bg="#f7f9fc", font=f, anchor="w", justify="left").pack(fill="x", padx=16)
+        tk.Radiobutton(w, text="线上视频/语音（面试官的声音从电脑播放出来，直接录电脑声音；麦克风只认你）", variable=online, value=True, bg="#f7f9fc", font=f, anchor="w", justify="left").pack(fill="x", padx=16)
+        warn = "小安全程不出声，回答只显示在窗口里。线上面试共享屏幕时对方会看到这个窗口。"
+        if OWNER not in self.core.spk.prints: warn = "还没登记你的声纹：线下面试分不清谁在说话，建议先点「登记声纹」。" + warn
+        tk.Label(w, text=warn, fg="#c62828", bg="#f7f9fc", font=("Microsoft YaHei", 9, "bold"), wraplength=520, justify="left").pack(fill="x", padx=10, pady=6)
+        aid = tk.BooleanVar(value=False)
+        tk.Checkbutton(w, text="这场面试没有规定禁止使用外部辅助（规定禁止的面试和笔试不要开，只做赛前练习）", variable=aid,
+                       bg="#f7f9fc", font=f, wraplength=520, justify="left", anchor="w").pack(fill="x", padx=10)
+        st = tk.Label(w, text="", fg="#c62828", bg="#f7f9fc", font=f); st.pack(fill="x", padx=10)
+        def go():
+            if not aid.get(): st.config(text="先确认上面这一条再开始"); return
+            jd = self.iv_jd.get()
+            opts = {"jd": "" if jd == "（不选）" else jd, "jd_text": jdt.get("1.0", "end").strip(),
+                    "resume": self.iv_cv.get(), "note": note.get("1.0", "end").strip()}
+            w.destroy(); self.ivdlg = None
+            self.core.start_interview(opts, online.get()); self.iv_layout(True)
+        tk.Button(w, text="开始面试", command=go, width=14, bg="#1f4e9c", fg="white").pack(pady=(0, 10))
+        self.iv_filled = False
+        def ask(n=0):                                  # 大脑刚连上时可能还没通：没拿到列表就隔一会儿再要
+            if self.iv_filled or n > 20 or self.ivdlg is not w or not w.winfo_exists(): return
+            self.core.link.send({"t": "vi_opts"}); self.root.after(1500, ask, n + 1)
+        ask()
+
+    def iv_fill(self, m):
+        if self.ivdlg is None or not self.ivdlg.winfo_exists(): return
+        self.iv_filled = True
+        self.iv_jd.config(values=["（不选）"] + list(m.get("jds") or []))
+        self.iv_cv.config(values=list(m.get("resumes") or ["通用简历"]))
+
+    def iv_layout(self, on):
+        r, s = self.root, self.root.winfo_fpixels("1i") / 96.0
+        if on:
+            self.geo0 = r.geometry()
+            w, h = int(620 * s), int(420 * s)
+            r.geometry("%dx%d+%d+0" % (w, h, (r.winfo_screenwidth() - w) // 2))      # 屏幕正上方，挨着摄像头，念的时候不明显低头
+            r.title("面试提词（小安不出声）"); r.attributes("-topmost", True)
+            self.big.config(font=("Microsoft YaHei", 16, "bold"), wraplength=int(580 * s),
+                            text="面试模式已开：面试官一说完，建议回答出现在这里，照着念就行。")
+            self.ivwarn.pack(fill="x", padx=8, pady=(0, 2), before=self.big)
+            self.ivbtn.config(text="■ 结束面试", fg="#c62828"); self.againbtn.pack(side="left", padx=4, after=self.ivbtn)
+        else:
+            if self.geo0: r.geometry(self.geo0)
+            r.title(OWN_TITLES[0])
+            self.big.config(font=("Microsoft YaHei", 15, "bold"), wraplength=int(520 * s), text="面试模式已关，又能跟小安说话了。")
+            self.ivwarn.pack_forget(); self.againbtn.pack_forget()
+            self.ivbtn.config(text="🎤 面试模式", fg="#1f4e9c")
 
     def vp_check(self):
         """老板的声纹登记好以前，一直挂着红色提示。"""
@@ -611,18 +781,28 @@ class App:
                 if k == "status": self.status.config(text=(p + ("　" + self.lat if self.lat else ""))[:100])
                 elif k == "partial":
                     if self.txt.tag_ranges("partial"): self.txt.delete("partial.first", "partial.last")
-                    self.txt.insert("end", "我：" + p + "\n", "partial"); self.txt.see("end")
+                    who, p = p if isinstance(p, tuple) else ("我", p)
+                    self.txt.insert("end", who + "：" + p + "\n", "partial"); self.txt.see("end")
                 elif k == "me": self.line("me", *(p if isinstance(p, tuple) else (p, None)))
                 elif k == "ready":
                     if self.big.cget("text") == CONNECTING: self.big.config(text="连上了，直接说话就行，比如“今天有什么要我拍板的？”")
-                elif k == "reply": self.big.config(text=SENS_RE.sub(r"\1***", p))
-                elif k == "reply_done": self.line("bot", p.strip())
+                elif k == "reply":
+                    if self.core.iv and p.strip().startswith("（等他说完"): self.status.config(text="（面试官好像还没说完，等他说完再出回答）")
+                    else: self.big.config(text=SENS_RE.sub(r"\1***", p))
+                elif k == "reply_done":
+                    if not (self.core.iv and p.strip().startswith("（等他说完")): self.line("bot", p.strip())
                 elif k == "interrupt" and p: self.big.config(text="（" + p + "）")
                 elif k == "detail":
                     self.txt.insert("end", "——%s——\n%s\n——————\n" % p, "detail"); self.txt.see("end")
                 elif k == "confirm": self.show_card(p)
                 elif k == "card_done": self.card_done(p)
                 elif k == "actlog": self.actlog = p; self.fill_log()
+                elif k == "iv_q":
+                    if (p[1] or {}).get("level") == "typed": self.line("me", p[0].replace("（老板打字补充）", "", 1), p[1])
+                    else: self.line("iv", *p)
+                elif k == "iv_side": self.status.config(text="麦克风里听到别人说话（线上面试以电脑声音为准，没当成提问）：" + p[0][:30])
+                elif k == "vi_opts": self.iv_fill(p)
+                elif k == "latency_iv": self.lat = "上一题：面试官说完→出字 %.1f 秒" % p; self.status.config(text=self.lat)
                 elif k == "latency": self.lat = "上一句：你说完→我开口 %.1f 秒" % p; self.status.config(text=self.lat)
         except queue.Empty:
             pass
@@ -699,9 +879,52 @@ def filetest(path):
     if lats: print("说完→开口 平均 %.2fs（%d 句）" % (sum(lats) / len(lats), len(lats)))
     core.close()
 
+def ivtest(enroll_wav, mic_wav, lb_wav=None):
+    """面试模式自测（不开麦克风、不出声、不弹窗）：enroll_wav 登记成“老板”（存临时声纹文件），
+    mic_wav 当麦克风，lb_wav（可选，给了就是线上面试）当电脑播放的声音；打印每题延迟和回答。"""
+    import numpy as np, wave
+    assert os.environ.get("VOICEMATE_VP"), "要设 VOICEMATE_VP 指到临时文件，别碰正式声纹"
+    rd = lambda p: np.frombuffer((lambda w: w.readframes(w.getnframes()))(wave.open(p)), np.int16).astype(np.float32) / 32768
+    mic = rd(mic_wav); lb = rd(lb_wav) if lb_wav else None
+    if lb is not None:
+        n = max(len(mic), len(lb)); mic = np.pad(mic, (0, n - len(mic))); lb = np.pad(lb, (0, n - len(lb)))
+    lats, lv, q_t = [], [0.0], [0.0]
+    def ui(k, p):
+        if k == "iv_q": q_t[0] = lv[0]; print("面试官：", p[0])
+        elif k == "me": print("老板（%s %.2f）：" % (p[1].get("level"), p[1].get("score") or 0), p[0])
+        elif k == "iv_side": print("（麦克风里的别人，忽略）", p[0])
+        elif k == "reply_done": print("  建议回答：", p.replace("\n", " ⏎ "))
+        elif k == "latency_iv":
+            tot = time.time() - q_t[0]; lats.append((tot, p)); print("   面试官说完→出字 %.2fs（识别出句→出字 %.2fs）" % (tot, p))
+    core = Core(ui, mute=True)
+    while core.spk.ex is None: time.sleep(0.2)
+    print("登记：", core.spk.enroll(OWNER, rd(enroll_wav)))
+    core.link.connected.wait(60); time.sleep(3)
+    core.start_interview({"jd": "量化研究实习", "resume": "通用简历", "note": "自测"}, lb is not None, capture_lb=False)
+    time.sleep(4)
+    while not core.asr.ok or (core.lb and not core.lb[1].ok): time.sleep(0.2)
+    t0 = time.time()
+    for i in range(0, len(mic) - cc.FRAME, cc.FRAME):
+        while time.time() < t0 + i / cc.SR: time.sleep(0.004)
+        fr = mic[i:i + cc.FRAME]; core.feed(fr)
+        e = float(np.sqrt(np.mean(fr * fr)))
+        if lb is not None:
+            fl = lb[i:i + cc.FRAME]; core.lb[1].feed(fl); e = max(e, float(np.sqrt(np.mean(fl * fl))))
+        if e > 0.01: lv[0] = time.time()
+    for _ in range(300):
+        z = np.zeros(cc.FRAME, np.float32); core.feed(z)
+        if core.lb: core.lb[1].feed(z)
+        time.sleep(0.03)
+    if lats: print("面试官说完→出字 平均 %.2fs，最慢 %.2fs（%d 题）" % (sum(a for a, _ in lats) / len(lats), max(a for a, _ in lats), len(lats)))
+    core.stop_interview(); time.sleep(1); core.close()
+
 if __name__ == "__main__":
     import numpy, soundcard        # noqa: 主线程先 import（COM）
     import warnings; warnings.filterwarnings("ignore")
+    if "--ivtest" in sys.argv:        # 面试模式自测：声纹存临时文件，不碰正式的
+        import tempfile
+        os.environ["VOICEMATE_VP"] = os.path.join(tempfile.mkdtemp(), "vp.json"); globals()["VP_FILE"] = os.environ["VOICEMATE_VP"]
+        ivtest(*sys.argv[sys.argv.index("--ivtest") + 1:]); sys.exit(0)
     if "--spktest" in sys.argv:       # 自测：用 spktest 里的合成音色登记 + 识别（声纹存临时文件，不碰正式的）
         import glob, wave, numpy as np, tempfile
         os.environ["VOICEMATE_VP"] = VP_FILE = os.path.join(tempfile.gettempdir(), "vm_vp_test.json")
@@ -754,10 +977,36 @@ if __name__ == "__main__":
             def typed():
                 app.entry.insert("1.0", "测试：用一句话说你是谁，再把路径 D:\\测试\\a b.pdf 原样写在屏幕上")
                 app.send_text()
-            app.root.after(9000, typed)
+            if "--ivdry" in sys.argv:          # 面试模式界面自测：对话框也建成隐藏的，不在屏幕上出现
+                T0 = app.tk.Toplevel
+                class HiddenTop(T0):
+                    def __init__(self, *a, **k): T0.__init__(self, *a, **k); self.withdraw()
+                app.tk.Toplevel = HiddenTop
+                def walk(w):
+                    yield w
+                    for c in w.winfo_children(): yield from walk(c)
+                def iv_open():
+                    app.iv_toggle(); d = app.ivdlg
+                    for wd in list(walk(d)):
+                        if wd.winfo_class() == "Checkbutton": wd.invoke()
+                    app.root.after(8000, iv_go)
+                def iv_go():
+                    logf("voicemate ivdry", "岗位可选", len(app.iv_jd.cget("values")), "简历可选", len(app.iv_cv.cget("values")))
+                    app.iv_jd.set("量化研究实习")
+                    for wd in list(walk(app.ivdlg)):
+                        if wd.winfo_class() == "Button" and wd.cget("text") == "开始面试": wd.invoke(); break
+                    logf("voicemate ivdry", "开始后 标题", app.root.title(), "窗口", app.root.geometry(), "面试中", bool(app.core.iv))
+                    app.root.after(4000, lambda: (app.entry.insert("1.0", "你为什么想做量化研究？"), app.send_text()))
+                    app.root.after(14000, iv_end)
+                def iv_end():
+                    logf("voicemate ivdry", "大字", app.big.cget("text").replace("\n", "⏎")[:150])
+                    app.iv_toggle(); logf("voicemate ivdry", "结束后 标题", app.root.title(), "面试中", bool(app.core.iv))
+                app.root.after(6000, iv_open)
+            else:
+                app.root.after(9000, typed)
             orig = app.line
             def line(who, text, spk=None):
-                logf("voicemate dry 对话", app.label(spk) if who == "me" else "小安", text.replace("\n", "⏎")[:120]); orig(who, text, spk)
+                logf("voicemate dry 对话", app.label(spk) if who == "me" else "面试官" if who == "iv" else "小安", text.replace("\n", "⏎")[:120]); orig(who, text, spk)
             app.line = line
-            app.root.after(20000, done)
+            app.root.after(32000 if "--ivdry" in sys.argv else 20000, done)
         app.root.mainloop()

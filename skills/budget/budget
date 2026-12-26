@@ -320,7 +320,7 @@ def alert(d):
                  f"可持续速度约 {(hl['cap'] - d['used_pct']) / max(1, d['hours_left']):.2f}%/小时；请错开大活，先保老板交代的和在岗监控。")
             out.append('【放慢】' + m); ntc.append('【放慢】' + m)
         lowp = max(d['proj3h'], d['proj24h'])
-        if d['hours_left'] > 12 and lowp < 80 and 12 <= time.gmtime(now + 8 * 3600).tm_hour < 22 and due('low', 12 * 3600):
+        if d['hours_left'] > 12 and lowp < 80 and bud.get('mute_low_until', 0) < now and 12 <= time.gmtime(now + 8 * 3600).tm_hour < 22 and due('low', 12 * 3600):
             m = (f"照近 24 小时的速度，重置时全公司只用到约 {lowp:.0f}%，会浪费约 {95 - lowp:.0f}%。效率优先：有能出成果的活就放出来，"
                  f"不用申请；只看全公司硬线（现在 {hl['cap']}%）和 5 小时窗口。")
             out.append('【加活】' + m); ntc.append('【加活】' + m)
