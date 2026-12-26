@@ -49,3 +49,6 @@ tsx sh mac 'python -m pip install --user -i https://pypi.tuna.tsinghua.edu.cn/si
 - API Key 只在凭据管理器里，代码每次读出来直接用，不写文件、不打日志。
 - 出台词走本账号 Claude 额度（haiku，每句一轮，很少）。
 - 外放时麦克风会收进对方声音（对方说话期间已屏蔽麦克风，停顿时仍可能误收），建议戴耳机。
+
+## 面试档案（12-26）
+面试模式的背景改用后勤「面试问答」的 interview-answer（`ia.system` 开场、每句对方的话附 `ia.context`），代替旧简历文件；档案在 ~/data/interview-kb，每次读最新的。通话背景里写了禁止外部辅助（`ia.blocked`）就整场拒答。对方问有没有用 AI、是不是看稿，只出“（这个请你自己如实回答，别照念）”。

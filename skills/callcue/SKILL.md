@@ -14,3 +14,5 @@ description: 通话提词器 callcue（含模拟面试官模式）：老板在�
 - 台词规则在 brain.py 的 COMMON/MODES：不编造经历，薪资/报价/工期/签约/见面只给“我确认一下再答复您”；面试读 ~/.callcue/config.json 里列的简历资料。
 - 排查：笔记本 `%LOCALAPPDATA%\callcue\callcue.log`，mini `~/.callcue/brain.log`；`python callcue.py --selftest`。
 - 红线：不替老板注册/充值云账号；Key 不落文件；测试要出声或弹窗时先 `pcctl lock`，不私自给任何人打电话。
+
+- 面试模式（12-26 起）用 interview-answer 技能的档案出台词；**对方规定禁止外部辅助的面试和笔试不出实时台词，只做赛前练习**；被问有没有用 AI，只提示老板如实回答。
