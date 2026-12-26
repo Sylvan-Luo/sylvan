@@ -111,7 +111,7 @@ class Player:
 # ---------------- 声纹（全部在笔记本本地：模型、计算、登记的声纹都不出这台电脑） ----------------
 VP_FILE = os.environ.get("VOICEMATE_VP") or os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "callcue", "voiceprints.json")
 SPK_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "campplus_zh.onnx")
-OWNER, HI, LO = "老板", 0.60, 0.55        # ≥0.60 认定是此人（老板 12-23 指示，原 0.70）；0.55–0.60 认不准（只对老板）；以下当陌生人
+OWNER, HI, LO = CONF.get("owner_name") or "老板", 0.60, 0.55        # ≥0.60 认定是此人（老板 12-23 指示，原 0.70）；0.55–0.60 认不准（只对老板）；以下当陌生人
 ENROLL_TEXT = ["今天是十二月二十三号，我在用语音助理小安。", "请帮我看一下总控台有没有要我拍板的请示。",
                "把桌面上课程作业文件夹里的报告打开给我看看。", "量化组和期末组最近的进展，用两三句话说给我听。",
                "这段话只用来登记我的声纹，只存在这台笔记本上。", "一二三四五六七八九十，春夏秋冬，东南西北。"]
@@ -149,7 +149,9 @@ class Speakers:
         if self.ex is None or len(a) < 16000 * 0.6:
             return {"level": "unenrolled"} if owner_missing else {"level": "stranger", "name": "没认出", "score": None}
         v = self.emb(a)
-        best, sc = max(((n, max(float(v @ np.array(e)) for e in self.embs(p))) for n, p in self.prints.items()), key=lambda x: x[1])
+        scores = {n: max(float(v @ np.array(e)) for e in self.embs(p)) for n, p in self.prints.items()}
+        best, sc = max(scores.items(), key=lambda x: x[1])
+        self.last_v, self.last_owner = v, scores.get(OWNER)
         if owner_missing:
             return {"level": "known", "name": best, "score": round(sc, 2)} if sc >= HI else {"level": "unenrolled", "score": round(sc, 2)}
         lv = ("boss" if best == OWNER else "known") if sc >= HI else ("maybe" if best == OWNER and sc >= LO else "stranger")
@@ -330,7 +332,7 @@ class Core:
         self.interrupt("")
         self.iv = {"opts": opts, "online": online}
         logf("voicemate 面试模式 开", "线上" if online else "线下", opts.get("jd", ""), opts.get("resume", ""))
-        self.iv_buf, self.iv_partial, self.iv_forced = [], "", ""
+        self.iv_buf, self.iv_partial, self.iv_forced, self.iv_others = [], "", "", []
         self.send_start()
         if online and not self.lb:
             stop = threading.Event()
@@ -375,7 +377,7 @@ class Core:
             self.t_q_end = time.time(); return self._iv_flush(force=True)
         logf("voicemate 面试 手动出答案（没有新话）")
         self.t_q_end = time.time(); self.ui("card_q", "（按了出答案）"); self.ui("card_sent", None)
-        self.link.send({"t": "text", "who": "other", "text": "（老板按了“出答案”：请就面试官刚才最后说的内容给出回答）"})
+        self.link.send({"t": "text", "who": "other", "text": "（%s按了“出答案”：请就面试官刚才最后说的内容给出回答）" % OWNER})
 
     def _iv_cancel(self, later=None):
         t = getattr(self, "iv_timer", None)
@@ -411,7 +413,7 @@ class Core:
         logf("voicemate 面试 发题 距出句 %.2fs" % (time.time() - (self.t_q_end or time.time())), q[:30])
         if self.ACK.match(norm(q)) and not force:   # 面试官只是附和（好的/嗯/对/OK/明白）：不出回答，等他下一句
             self.t_q_end = None; self.ui("card_drop", None); return
-        self.ui("card_sent", None)
+        self.ui("card_sent", None); self.t_q_open = self.t_q_end
         if not self.link.send({"t": "text", "who": "other", "text": q}):
             self.ui("status", "大脑还没连上，这句没送出去")
             self.ui("card_fail", None)
@@ -422,8 +424,19 @@ class Core:
         try: spk = self.spk.identify(utter_audio(frames))
         except Exception as e: logf("声纹识别失败", repr(e)); spk = {"level": "stranger", "name": "没认出", "score": None}
         lv = spk.get("level")
-        if lv == "maybe" and (self.QEND.search(text) or self.QANY.search(text) or getattr(self, "iv_buf", None)):
+        so, v = getattr(self.spk, "last_owner", None), getattr(self.spk, "last_v", None)
+        others = getattr(self, "iv_others", [])
+        how = ""
+        if so is not None and v is not None and len(others) >= 2 and 0.40 <= so < 0.80:
+            import numpy as np
+            si = sorted((float(v @ o) for o in others), reverse=True)[:3]; si = sum(si) / len(si)
+            lv = "boss" if so >= si + 0.03 else "stranger"; how = "相对：像你 %.2f / 像面试官 %.2f" % (so, si)
+            spk = dict(spk, level=lv, name=OWNER if lv == "boss" else "面试官", score=round(so, 2))
+        elif lv == "maybe" and (self.QEND.search(text) or self.QANY.search(text) or getattr(self, "iv_buf", None)):
             lv = "stranger"      # 认不准时：像问句，或者面试官上半句还攒着没发（“那你说一下，……”）→ 当面试官
+        if v is not None and so is not None and lv not in ("boss", "maybe") and so < 0.45:
+            self.iv_others = (others + [v])[-12:]          # 有把握是面试官的句子：攒成这场面试官的声音样本
+        if how: logf("voicemate 面试 声纹", how, "→", "你" if lv == "boss" else "面试官", text[:20])
         if lv in ("boss", "maybe"):
             if getattr(self, "iv_buf", None): self._iv_cancel(); self._iv_flush()     # 他开始答了：先把攒着的题发出去
             self.ui("me", (text, spk)); self.link.send({"t": "text", "who": "me", "text": text, "spk": spk})
@@ -484,7 +497,7 @@ class Core:
         self.t_user_end, self.t_first_audio = time.time(), None
         spk = {"level": "typed", "name": OWNER}
         if self.iv:                                   # 面试中打字：当成要提词器回答的问题/提示
-            return self._iv_question("（老板打字补充）" + text, spk)
+            return self._iv_question("（%s打字补充）" % OWNER + text, spk)
         self.ui("me", (text, spk))
         if not self.link.send({"t": "text", "who": "me", "text": text, "spk": spk}):
             self.ui("status", "大脑还没连上，这句没发出去"); return
@@ -546,6 +559,11 @@ class Core:
         elif t == "browser_req": threading.Thread(target=self._browser, daemon=True).start()
         elif t == "actlog": self.ui("actlog", m.get("items") or [])
         elif t == "vi_opts": self.ui("vi_opts", m)
+        elif t == "cue_open" and self.iv:
+            if getattr(self, "t_q_open", None):
+                lat, self.t_q_open = time.time() - self.t_q_open, None
+                logf("voicemate 面试 先念 latency %.2fs" % lat); self.ui("latency_open", lat)
+            self.ui("card_open", (m.get("q", ""), m.get("text", "")))
         elif t == "status": self.ui("status", m["msg"])
         elif t == "err": self.ui("status", "出错：" + m["msg"])
 
@@ -603,6 +621,7 @@ class App:
         self.ivwarn = tk.Label(r, text="⚠ 面试模式：小安不出声，只在这里出字。线上面试共享屏幕时，对方会看到这个窗口。", fg="#c62828", bg="#fde7e7",
                                font=("Microsoft YaHei", 9, "bold"), anchor="w", padx=8)
         self.ivdlg, self.geo0 = None, None
+        self.vp_hint = tk.Label(r, text="", fg="#7a4b00", bg="#fff4d6", font=("Microsoft YaHei", 9), anchor="w", padx=8, wraplength=int(560 * r.winfo_fpixels("1i") / 96.0), justify="left")
         tk.Checkbutton(bar, text="保存文字记录", variable=self.save, bg="#f7f9fc").pack(side="left", padx=6)
         tk.Button(bar, text="动作记录", command=self.show_log, width=8).pack(side="right")
         tk.Button(bar, text="登记声纹", command=self.enroll_dialog, width=8).pack(side="right", padx=4)
@@ -628,7 +647,8 @@ class App:
         self.cardbox = tk.Text(r, wrap="word", relief="flat", bg="#ffffff", padx=8, pady=4, spacing1=2, cursor="arrow")
         self.cardbox.tag_config("q", font=("Microsoft YaHei", 10), foreground="#8a6d3b")
         self.cardbox.tag_config("a", font=("Microsoft YaHei", 15, "bold"), foreground="#1a2b4c")
-        self.cardbox.tag_config("ph", font=("Microsoft YaHei", 12), foreground="#9aa5b5")
+        self.cardbox.tag_config("ph", font=("Microsoft YaHei", 10), foreground="#9aa5b5")
+        self.cardbox.tag_config("op", font=("Microsoft YaHei", 14), foreground="#2e7d32")
         self.cardbox.tag_config("new", background="#eaf1fb")
         self.cardbox.tag_config("sep", font=("Microsoft YaHei", 4), foreground="#dde3ea")
         self.cardbox.bind("<MouseWheel>", lambda e: setattr(self, "user_scroll_t", time.time()))
@@ -673,7 +693,7 @@ class App:
     def label(spk):
         spk = spk or {}
         lv, sc = spk.get("level"), spk.get("score")
-        if lv == "typed": return "老板（打字）"
+        if lv == "typed": return OWNER + "（打字）"
         if lv in (None, "unenrolled"): return "我"
         nm = {"boss": OWNER, "maybe": OWNER + "?", "known": spk.get("name", "")}.get(lv, spk.get("name") or "陌生人")
         return nm + (" %.2f" % sc if isinstance(sc, (int, float)) else "")
@@ -804,7 +824,7 @@ class App:
             self.root.after(6000, later)
 
     def card_q(self, text):
-        text = text.replace("（老板打字补充）", "（你打的字）", 1)
+        text = text.replace("（%s打字补充）" % OWNER, "（你打的字）", 1)
         open_ = [c for c in self.cards if not c["sent"] and c["cid"] is None]
         if open_:
             c = open_[-1]; c["q"] += " " + text; self._card_replace(c, "q", c["q"], "q")
@@ -837,9 +857,26 @@ class App:
         if len(mine) > 1: self._card_replace(head, "q", head["q"], "q")
         head["cid"] = cid
 
+    def _card_find(self, q):
+        nq = norm(q)
+        for c in reversed(self.cards):
+            if norm(c["q"]) and norm(c["q"]) in nq: return c
+        return None
+
+    def card_open(self, q, text):
+        """快模型先出的一句：正式回答还没出字时先显示，给老板马上能念的一句。"""
+        c = self._card_find(q)
+        if not c or c.get("ans"): return
+        c["op"] = text.strip()
+        self._card_replace(c, "a", "先念：" + c["op"], ("op", "new"))
+
     def card_set(self, cid, text):
         for c in self.cards:
             if c["cid"] == cid:
+                c["ans"] = text
+                if text.strip().startswith("（闲聊"):          # 旁边人的闲聊：折成一行小字，不占地方
+                    self._card_replace(c, "a", "（像是旁边的闲聊，没出答案）", ("ph",)); return
+                if c.get("op"): text = "先念：" + c["op"] + "\n" + text.strip()
                 tags = ("a", "new") if c is self.cards[-1] or not any(x["cid"] is not None for x in self.cards[self.cards.index(c) + 1:]) else ("a",)
                 self._card_replace(c, "a", SENS_RE.sub(r"\1***", text.strip()), tags); return
 
@@ -862,6 +899,16 @@ class App:
         tid, self.hk_tid = getattr(self, "hk_tid", None), None
         if tid:
             import ctypes; ctypes.windll.user32.PostThreadMessageW(tid, 0x0012, 0, 0)
+
+    def vp_watch(self, spk):
+        """老板说话的声纹分数一直贴着线：提示他在现在的环境下再登记一份（换房间、换麦克风后分数会掉）。"""
+        if not spk or spk.get("level") not in ("boss", "maybe") or spk.get("score") is None: return
+        self.vp_recent = (getattr(self, "vp_recent", []) + [spk["score"]])[-8:]
+        r = self.vp_recent
+        if len(r) >= 5 and sum(r) / len(r) < 0.70 and not getattr(self, "vp_hinted", False):
+            self.vp_hinted = True
+            self.vp_hint.config(text="你在现在这个环境下声纹分数偏低（最近平均 %.2f）：建议点「登记声纹」再登记一份（追加，不覆盖原来的）。" % (sum(r) / len(r)))
+            self.vp_hint.pack(fill="x", padx=8, pady=(0, 2), after=self.ivwarn if self.core.iv else self.bar)
 
     def vp_check(self):
         """老板的声纹登记好以前，一直挂着红色提示。"""
@@ -944,7 +991,9 @@ class App:
                     if self.txt.tag_ranges("partial"): self.txt.delete("partial.first", "partial.last")
                     who, p = p if isinstance(p, tuple) else ("我", p)
                     self.txt.insert("end", who + "：" + p + "\n", "partial"); self.txt.see("end")
-                elif k == "me": self.line("me", *(p if isinstance(p, tuple) else (p, None)))
+                elif k == "me":
+                    self.line("me", *(p if isinstance(p, tuple) else (p, None)))
+                    if isinstance(p, tuple): self.vp_watch(p[1])
                 elif k == "ready":
                     if self.big.cget("text") == CONNECTING: self.big.config(text="连上了，直接说话就行，比如“今天有什么要我拍板的？”")
                 elif k == "reply":
@@ -964,9 +1013,10 @@ class App:
                 elif k == "card_fail": self.card_drop(fail=True)
                 elif k == "card_start": self.card_start(*p)
                 elif k == "card": self.card_set(*p)
+                elif k == "card_open": self.card_open(*p)
                 elif k == "force": self.core.force()
                 elif k == "iv_q":
-                    if (p[1] or {}).get("level") == "typed": self.line("me", p[0].replace("（老板打字补充）", "", 1), p[1])
+                    if (p[1] or {}).get("level") == "typed": self.line("me", p[0].replace("（%s打字补充）" % OWNER, "", 1), p[1])
                     else: self.line("iv", *p)
                 elif k == "iv_side": self.status.config(text="麦克风里听到别人说话（线上面试以电脑声音为准，没当成提问）：" + p[0][:30])
                 elif k == "vi_opts": self.iv_fill(p)
@@ -1052,6 +1102,8 @@ def ivtest(enroll_wav, mic_wav, lb_wav=None):
     mic_wav 当麦克风，lb_wav（可选，给了就是线上面试）当电脑播放的声音；打印每题延迟和回答。"""
     import numpy as np, wave
     assert os.environ.get("VOICEMATE_VP"), "要设 VOICEMATE_VP 指到临时文件，别碰正式声纹"
+    if os.environ.get("VM_TEST_SOCK"):     # 连 mini 上单独起的测试大脑，不碰老板正在用的那个
+        CONF.update(remote_sock=os.environ["VM_TEST_SOCK"], local_port=47392, remote_cmd="echo callcue brain ready; cat")
     rd = lambda p: np.frombuffer((lambda w: w.readframes(w.getnframes()))(wave.open(p)), np.int16).astype(np.float32) / 32768
     mic = rd(mic_wav); lb = rd(lb_wav) if lb_wav else None
     if lb is not None:
@@ -1059,9 +1111,10 @@ def ivtest(enroll_wav, mic_wav, lb_wav=None):
     lats, lv, q_t = [], [0.0], [0.0]
     def ui(k, p):
         if k == "iv_q": q_t[0] = lv[0]; print("面试官：", p[0])
-        elif k == "me": print("老板（%s %.2f）：" % (p[1].get("level"), p[1].get("score") or 0), p[0])
+        elif k == "me": print(OWNER + "（%s %.2f）：" % (p[1].get("level"), p[1].get("score") or 0), p[0])
         elif k == "iv_side": print("（麦克风里的别人，忽略）", p[0])
         elif k == "card_start": print("  ▶ 新卡（回答这些问题）:", p[1])
+        elif k == "latency_open": print("   先念一句出来 %.2fs（识别出句起）" % p)
         elif k == "card_drop": print("  （纯附和，不出卡）")
         elif k == "reply_done": print("  建议回答：", p.replace("\n", " ⏎ "))
         elif k == "latency_iv":

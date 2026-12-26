@@ -26,9 +26,20 @@ except Exception:
 
 HOME = Path.home()
 D = HOME / ".callcue"
-SOCK = D / "brain.sock"
+# 用户本人的称呼、年级等个人信息放本机 ~/.callcue/persona.json（不进仓库）：
+#   {"name": "称呼", "facts": "一句基本事实，可写 {grade} 占年级", "enroll_year": 2024, "vi_rules": ["面试模式额外规则", ...],
+#    "vi_strip": ["档案里本人还没确认、先不给模型看的原文片段", ...]}
+def _persona():
+    try: return json.loads((D / "persona.json").read_text(encoding="utf-8"))
+    except Exception: return {}
+PERSONA = _persona()
+ME = PERSONA.get("name") or "用户"
+def me(t): return t.replace("{ME}", ME)
+SOCK = Path(os.environ.get("CALLCUE_SOCK") or (D / "brain.sock"))      # 测试时另起一个实例：CALLCUE_SOCK=别的路径（不写 pid、不加载本地识别）
+TEST_INSTANCE = bool(os.environ.get("CALLCUE_SOCK"))
 CFG = D / "config.json"
 LOG = D / "brain.log"
+if TEST_INSTANCE: LOG = D / "brain-test.log"
 CLAUDE = str(HOME / ".local/bin/claude")
 IDLE_EXIT = 30 * 60          # 没有连接 30 分钟后自己退出（按需由笔记本拉起）
 
@@ -50,7 +61,7 @@ class ASR:
         self.repo = repo
         self.q = queue.Queue()
         self.ready = False
-        threading.Thread(target=self._run, daemon=True).start()
+        if not TEST_INSTANCE: threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         import numpy as np, mlx_whisper
@@ -84,29 +95,29 @@ class ASR:
         self.q.put((pcm, cb))
 
 # ---------------- 台词：常驻 claude 进程 ----------------
-COMMON = """你是“实时通话提词器”。用户老板正在用微信语音/视频和对方通话，你根据通话记录，写出老板【下一句】可以照着直接念出来的话。
+COMMON = """你是“实时通话提词器”。用户{ME}正在用微信语音/视频和对方通话，你根据通话记录，写出{ME}【下一句】可以照着直接念出来的话。
 输出规则（必须遵守）：
-- 只输出台词本身：不加引号、不加“老板：”之类前缀、不解释、不加括号备注、不用 markdown。
+- 只输出台词本身：不加引号、不加“{ME}：”之类前缀、不解释、不加括号备注、不用 markdown。
 - 1–3 句、不分段，口语化、自然、简短（一般不超过 50 字；对方要求自我介绍或详细讲时最多 100 字，说完可留一句“您想听哪部分细节？”），像真人在电话里说话。
 - 对方提问就直接回答；对方在陈述就简短回应再推进一步（必要时追问一个具体问题）。
 - 绝不编造经历、数据、成果、公司名、时间。只用下面给出的真实背景；背景里没有的，诚实说没做过或不确定，再说相关能力或愿意学。
 - 碰到报价、价格、薪资、承诺工期/交付时间、签约、付款、见面、入职日期等：不给具体数字或承诺，用稳妥说法，例如“这个我确认一下，稍后给您准确答复”。
 - 识别文字可能有错别字或断句不全，按语义理解；对方话明显没说完时，只给一个简短承接，例如“嗯，您说”。
-- “我：”开头的行是老板实际说过的话，接着他的话往下说，不要重复他已经说过的内容。"""
+- “我：”开头的行是{ME}实际说过的话，接着他的话往下说，不要重复他已经说过的内容。"""
 
 MODES = {
     "interview": "场景：求职面试（多为远程实习/兼职的电话或视频面试）。语气：礼貌、真诚、有条理，用“您”。回答尽量“结论 + 一个具体例子”。",
     "client": "场景：以公司名义和客户/合作方打电话谈业务。必须遵守下面【客户沟通规则】（公司客户沟通手册的外包话术包）："
               "身份只用规则里的说法（通话背景写明大单/小单就按它；没写时按规则里“第一次接触、不知道单子大小”的口径），不说“代表模方”“我们就是模方”；"
               "四不说：不报价格、不说免费试做、不谈付款方式、不约见面/电话/视频；对方问价格、工期、付款、见面，用规则第 3 节对应的过渡句接住，"
-              "规则表格最右一列（boss ask 等）是挂电话后老板自己做的内部动作，绝不念出来。规则是按文字消息写的，打电话时改成自然的口语，不念模板里的占位符。"
+              "规则表格最右一列（boss ask 等）是挂电话后{ME}自己做的内部动作，绝不念出来。规则是按文字消息写的，打电话时改成自然的口语，不念模板里的占位符。"
               "不编造公司案例、做过的项目、团队规模（通话背景里没写就别说“做过很多类似的”，可以说“您先说说需求，我们评估后给您看对应的方案”）；"
               "不承诺具体的答复时间（说“确认好尽快回复您”，不说“明天上午前”）；一通电话里身份口径前后一致：用了“小团队”就不要再冒出“模方”（规则第 3 节开头写了什么时候才能说“模方团队”），除非背景写明是大单、要转模方。"
               "也不要说“这两天/明天前给您答复”这类时间点。"
               "多问需求（规则第 2 节，一次只问 1–2 个）。称呼“X总/X经理/X老师”，全程用“您”。",
 }
 
-VI_PROMPT = """你是老板的“面试提词器”。老板正在参加求职面试（线下面对面或线上视频），你根据面试记录，写出他下一句可以照着念的回答。回答只显示在他的屏幕上，不会被念出来。
+VI_PROMPT = """你是{ME}的“面试提词器”。{ME}正在参加求职面试（线下面对面或线上视频），你根据面试记录，写出他下一句可以照着念的回答。回答只显示在他的屏幕上，不会被念出来。
 输出格式（严格遵守；不用 markdown 符号，不写 ** # 、不加引号和前缀）：
 第一行：核心回答，1–2 句口语，能直接念（一般不超过 60 字）。
 接着最多 4 行要点（宁少勿多），每行以“· ”开头，每条不超过 20 字，是他展开时看的关键词（例子、数字、步骤）。
@@ -116,10 +127,11 @@ VI_PROMPT = """你是老板的“面试提词器”。老板正在参加求职�
 - 面试官在寒暄、介绍公司或岗位、陈述：给一句得体的简短回应，必要时加一个可以问的问题，不写要点。
 - 面试官问“你有什么想问我们的”：给 2–3 个可以问的问题。
 - 面试官只说了一个词或短语（如“Triton？”“autotune 呢？”“具体说说”“支持向量机”）：当成在问这个，结合上下文直接答，不要等。
-- 新的面试记录里有两三个问题（面试官连着问）：第一行一句话把几问都接住，下面按“第一问：…”“第二问：…”分点答，每问一两行，总共不超过 6 行。
-- 跟着上下文走：“我：”开头的行是老板已经说过的话，不要重复他讲过的内容；面试官追问就接着之前的回答往深里说。
+- 只有消息末尾标明“面试官连着问了 N 个问题”时，才按“第一问：…”“第二问：…”分点答（第一行一句话把几问都接住，每问一两行，总共不超过 6 行）；一句话里带两个小问（如“介绍一下自己，之前做过算子吗”）算一个问题，自然地合在一起答，不写“第一问/第二问”。
+- “面试官”这句明显不是在问{ME}、和面试无关（旁边的人闲聊、打电话，聊游戏、吃饭、充电、天气等）：只输出“（闲聊）”。面试官介绍公司、岗位、项目时不算闲聊，照常简短回应。
+- 跟着上下文走：“我：”开头的行是{ME}已经说过的话，不要重复他讲过的内容；面试官追问就接着之前的回答往深里说。
 - 绝不编造：只用下面简历和背景资料里的经历、项目、数字、时间、公司名；资料里没有的，诚实说没做过或不熟，再说相关能力或打算怎么学。
-- 薪资、到岗时间、实习时长、每周天数、能否全职、手上其他 offer 等要老板自己定的：给稳妥说法（如“这个我想先多了解一下岗位安排，再跟您确认”），不给具体数字或承诺。
+- 薪资、到岗时间、实习时长、每周天数、能否全职、手上其他 offer 等要{ME}自己定的：给稳妥说法（如“这个我想先多了解一下岗位安排，再跟您确认”），不给具体数字或承诺。
 - 识别文字可能有错别字、同音字或断句不全，按语义理解。
 - 面试官用英文问，就用英文答（格式不变）。
 - 归属照实：借助 AI 或队友完成的部分照实说，不说“独立开发”“自研”；简历措辞和档案冲突时以档案为准。
@@ -186,6 +198,63 @@ def clean_env():
 import itertools
 CALL_SERIAL = itertools.count(1)
 
+OPENER_SYS = me("""你给正在面试的{ME}写“先念的一句”：面试官刚问完，正式回答还要一两秒才出来，你先给一句能马上念出口、给自己争取时间的承接话。
+只输出这一句（不超过 20 字），不加引号、前缀、解释。
+- 复述或承接问题的核心词，再接“我先说结论”“我理一下思路”“我讲讲我的理解”这类话。例：“SVM 是吧，我先说核心思路。”“为什么除以根号 d，我从方差讲起。”
+- 不含任何具体事实、数字、经历、结论，不回答问题本身。
+- 面试官问有没有用 AI、是不是在看稿，或者这句明显是旁边人的闲聊，只输出“-”。""")
+
+class Opener:
+    """面试模式：用快模型先出一句可以马上念的承接话（≤1 秒），Sonnet 的正式回答随后接上。"""
+    def __init__(self, model):
+        self.model, self.proc, self.lock = model, None, asyncio.Lock()
+
+    async def ensure(self):
+        if self.proc and self.proc.returncode is None: return
+        work = D / "work"; work.mkdir(exist_ok=True)
+        self.proc = await asyncio.create_subprocess_exec(
+            CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+            "--include-partial-messages", "--verbose", "--model", self.model, "--tools", "",
+            "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
+            "--disable-slash-commands", "--system-prompt", OPENER_SYS,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=open(D / "claude.err", "ab"),
+            cwd=str(work), env=clean_env(), limit=4 * 1024 * 1024)
+        log("opener started", self.proc.pid, self.model)
+
+    async def say(self, q, send, silent=False):
+        async with self.lock:
+            try:
+                await self.ensure()
+                t0, first, full = time.time(), None, ""
+                self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": "面试官：" + q}}, ensure_ascii=False) + "\n").encode())
+                await self.proc.stdin.drain()
+                while True:
+                    line = await asyncio.wait_for(self.proc.stdout.readline(), 20)
+                    if not line: raise RuntimeError("opener 退出")
+                    try: ev = json.loads(line)
+                    except Exception: continue
+                    if ev.get("type") == "stream_event":
+                        d = ev.get("event", {})
+                        if d.get("type") == "content_block_delta" and d.get("delta", {}).get("type") == "text_delta":
+                            full += d["delta"]["text"]
+                            if first is None: first = time.time() - t0
+                            if not silent and full.strip() not in ("-", "－"):
+                                await send({"t": "cue_open", "q": q, "text": full.strip()})
+                    elif ev.get("type") == "result":
+                        break
+                if not silent: log("opener first %dms total %dms" % (int((first or 0) * 1000), int((time.time() - t0) * 1000)))
+            except Exception as e:
+                log("opener fail", repr(e))
+                if self.proc:
+                    try: self.proc.kill()
+                    except Exception: pass
+                self.proc = None
+
+    def close(self):
+        if self.proc and self.proc.returncode is None:
+            try: self.proc.kill()
+            except Exception: pass
+
 class Call:
     """一通电话：一个常驻 claude 进程 + 待发送的通话记录。"""
     def __init__(self, send, mode, background, model):
@@ -232,23 +301,30 @@ class Call:
                 prof = ia.system(self.role, note)
             else:
                 prof = read_files(cfg, "profile_files", "interview")
-            lt = time.localtime(); grade = lt.tm_year - 2024 + (1 if lt.tm_mon >= 9 else 0)
-            self.system = prof if self.blocked else (VI_PROMPT + "\n\n今天是 %s。老板 2024 年 9 月入学某校本科，现在读大%s（说年级以这里为准，资料里的年级可能是旧的）。" % (time.strftime("%Y-%m-%d"), "一二三四五"[max(0, min(grade, 5) - 1)]) +
+            for x in PERSONA.get("vi_strip", []): prof = (prof or "").replace(x, "")    # 本人还没确认的档案片段，先不给模型看
+            lt = time.localtime(); ey = int(PERSONA.get("enroll_year") or 0)
+            grade = "一二三四五"[max(0, min(lt.tm_year - ey + (1 if lt.tm_mon >= 9 else 0), 5) - 1)] if ey else ""
+            facts = me(PERSONA.get("facts", "")).replace("{grade}", grade)
+            extra = "".join("\n- " + me(r) for r in PERSONA.get("vi_rules", []))
+            self.system = prof if self.blocked else (VI_PROMPT + extra + "\n\n今天是 %s。" % time.strftime("%Y-%m-%d") + facts +
                            ("\n\n【岗位 JD】\n" + jd[:14000] if jd else "") +
-                           ("\n\n【老板的补充说明（面试前填写）】\n" + opt["note"].strip() if opt.get("note", "").strip() else "") +
+                           ("\n\n【{ME}的补充说明（面试前填写）】\n" + opt["note"].strip() if opt.get("note", "").strip() else "") +
                            ("\n\n【这次投的定制简历（只能用这里和下面资料里有的事实）】\n" + resume if resume else "") +
-                           ("\n\n【老板的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
+                           ("\n\n【{ME}的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
+            self.opener = Opener(cfg.get("opener_model", "claude-haiku-5-5"))
             log("vinterview start", self.role, "blocked" if self.blocked else "", "ia" if ia else "no-ia", opt.get("jd", ""), "jd_text", len(opt.get("jd_text", "")), "resume", opt.get("resume", ""), len(resume))
         else:
           if mode == "interview" and ia:          # 提词器面试：同样用「面试问答」档案代替旧简历文件（老板要求两个都用）
               self.role = vi_role(background)
               self.blocked = ia.blocked(background)
               prof = ia.system(self.role, background) + "\n\n【特例】对方问有没有用 AI、是不是在看稿：只输出“（这个请你自己如实回答，别照念）”，括号保留，这是唯一可以用括号的情况。"
+              for x in PERSONA.get("vi_strip", []): prof = prof.replace(x, "")
               log("interview start", self.role, "blocked" if self.blocked else "", "ia")
           self.system = prof if getattr(self, "blocked", False) else (COMMON + "\n\n" + MODES.get(mode, MODES["interview"]) +
                        ("\n\n【客户沟通规则（必须遵守）】\n" + rules if rules else "") +
-                       ("\n\n【这通电话的背景（老板通话前填写）】\n" + background.strip() if background.strip() else "") +
-                       ("\n\n【老板的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
+                       ("\n\n【这通电话的背景（{ME}通话前填写）】\n" + background.strip() if background.strip() else "") +
+                       ("\n\n【{ME}的真实背景资料（只能用这里有的事实）】\n" + prof if prof else ""))
+        self.system = me(self.system)
         self.pending = []          # 还没交给模型的新通话记录
         self.busy = False
         self.again = False
@@ -321,7 +397,7 @@ class Call:
                     await self._ask(msg)
                     continue
                 if self.mode in ("vinterview", "interview") and not self.again and not any(l.startswith(("面试官：", "对方：")) for l in lines):
-                    self.pending = lines + self.pending; break      # 只有老板自己的话：记着，等对方下一句一起交给模型，不单独出一条
+                    self.pending = lines + self.pending; break      # 只有本人自己的话：记着，等对方下一句一起交给模型，不单独出一条
                 msg = ""
                 if lines:
                     msg += ("【新的面试记录】\n" if self.mode == "vinterview" else "【新的通话记录】\n") + "\n".join(lines) + "\n\n"
@@ -330,6 +406,10 @@ class Call:
                 if self.mode in ("vinterview", "interview") and q and ia and not getattr(self, "blocked", False):
                     try: msg += "【这题的提示材料】\n" + ia.as_text(ia.context(q, self.role)) + "\n\n"
                     except Exception as e: log("ia context fail", e)
+                if self.mode == "vinterview" and len(qs) >= 2:
+                    msg += "（面试官连着问了 %d 个问题）\n" % len(qs)
+                if self.mode == "vinterview" and qs and getattr(self, "opener", None) and not getattr(self, "blocked", False):
+                    asyncio.get_event_loop().create_task(self.opener.say(self.cue_q, self.send))
                 msg += ("上一句台词换一个说法（换个角度，同样简短）。" if self.again and not lines
                         else "请按格式给出我接下来的回答。" if self.mode == "vinterview" else "请写出我接下来要说的话。")
                 self.again = False
@@ -423,6 +503,7 @@ class Call:
         if self.proc and self.proc.returncode is None:
             try: self.proc.kill()
             except Exception: pass
+        if getattr(self, "opener", None): self.opener.close()
 
 # ---------------- 服务 ----------------
 class Brain:
@@ -470,6 +551,7 @@ class Brain:
                         call.request("【面试开始】")
                     else:
                         call.busy = True; loop.create_task(call.warm())
+                        if getattr(call, "opener", None): loop.create_task(call.opener.say("（预热，只回复：-）", send, silent=True))
                     await send({"t": "started", "call": call.serial, "mode": call.mode})
                     await send({"t": "status", "msg": "大脑就绪" + ("" if self.asr.ready else "（识别模型加载中）")})
                 elif t == "audio" and call:
@@ -529,7 +611,7 @@ async def main():
     b = Brain()
     srv = await asyncio.start_unix_server(b.handle, path=str(SOCK), limit=16 * 1024 * 1024)
     os.chmod(SOCK, 0o600)
-    (D / "brain.pid").write_text(str(os.getpid()))
+    if not TEST_INSTANCE: (D / "brain.pid").write_text(str(os.getpid()))
     log("brain up", os.getpid())
     asyncio.get_event_loop().create_task(b.idle_watch())
     async with srv:
