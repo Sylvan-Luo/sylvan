@@ -4,6 +4,7 @@
   ia.py ctx "问题" [--role ai|quant|research|general] [--json]   这一题的提示材料
   ia.py system [--role …]                                       面试开场的常驻系统提示
   ia.py list                                                    列出打磨过的回答
+  ia.py gaps                                                    列出还缺本人确认或补充的地方
   ia.py check                                                   检查档案格式和隐私
 
 档案目录默认 ~/data/interview-kb，可用环境变量 INTERVIEW_KB 改（没有档案也能用，只出骨架）。
@@ -27,7 +28,11 @@ PRINCIPLES = """【回答原则】
 5. 归属说实话：借助 AI 或队友完成的部分照实说，不说“独立开发”。被问细节答不上来时，说清懂到哪一步。
 6. 数字要带前提：是回测、是课程数据，还是很短的样本。
 7. 薪资、到岗、时长、其他 offer 只给稳妥说法，不定数字。
-8. 对方问有没有用 AI 或看稿：不编否认的话，只提示“这个请你自己如实回答”。"""
+8. 对方问有没有用 AI 或看稿：不编否认的话，只提示“这个请你自己如实回答”。
+9. 要点和展开也只写档案里有的事实。尤其别自己加“代码我都读过”“是我发现的”“因为喜欢所以”这类归属和动机；档案没写就不提。
+10. 时间说具体年月（如“2026 年 3 月到 8 月”），不说“今年”“去年”。
+11. 只输出能念的话，不提材料、档案、题型、骨架这些字眼；材料和问题对不上就直接按问题答，不解释。
+12. 现算的数字和概率没把握就不报，用材料里给的。"""
 
 def _read(p):
     try:
@@ -56,9 +61,9 @@ def _load():
     for f in sorted(KB.glob("answers/*.md")):
         for head, body in re.findall(r"^## (.+?)\n(.*?)(?=^## |\Z)", _read(f), re.S | re.M):
             g = lambda k: (re.search(r"^- %s: *(.+)$" % k, body, re.M) or [None, ""])[1].strip()
-            text = re.sub(r"^- (类型|岗位|关键词|档案): *.*$\n?", "", body, flags=re.M).strip()
+            text = re.sub(r"^- (类型|岗位|关键词|档案|待补): *.*$\n?", "", body, flags=re.M).strip()
             ans.append({"q": [x.strip() for x in head.split("|")], "type": g("类型"), "role": g("岗位"),
-                        "kw": g("关键词").lower().split(), "proj": g("档案").split(), "text": text, "file": f.name})
+                        "kw": g("关键词").lower().split(), "proj": g("档案").split(), "gap": g("待补"), "text": text, "file": f.name})
     _cache.update(sig=sig, sk=sk, proj=proj, ans=ans)
     return _cache
 
@@ -81,7 +86,7 @@ def context(question, role="general", limit=1500):
     q, ql, d, want = question.strip(), question.lower(), _load(), ROLE.get(role, role)
     typ = classify(q)
     sk = d["sk"].get(typ, {"骨架": "", "时长": ""})
-    out = {"type": typ, "skeleton": sk["骨架"], "length": sk["时长"], "answer": "", "matched": "", "facts": "", "projects": []}
+    out = {"type": typ, "skeleton": sk["骨架"], "length": sk["时长"], "answer": "", "matched": "", "gap": "", "facts": "", "projects": []}
     if ASK_AI.search(q):
         out.update(type="如实回答", skeleton="这个请你自己如实回答。", length="", ms=round((time.time() - t0) * 1000, 1))
         return out
@@ -94,6 +99,7 @@ def context(question, role="general", limit=1500):
             best = (s, a)
     if best[1] and best[0] >= 0.7:
         out["answer"], out["matched"] = best[1]["text"], best[1]["q"][0]
+        if best[1]["type"] in ("动机", "行为"): out["gap"] = best[1]["gap"]
     ps = sorted(d["proj"], key=lambda p: -(2 * _hits(p["kw"], ql) + (want in p["fit"]) + p["lead"].startswith("是")
                                           + 3 * bool(best[1] and p["id"] in best[1]["proj"])))
     named = [p for p in ps if _hits(p["kw"], ql)]
@@ -110,9 +116,11 @@ def context(question, role="general", limit=1500):
 
 def as_text(c):
     """拼进常驻模型那一轮的文字。"""
-    s = "【这题的类型】%s（%s）\n【骨架】%s" % (c["type"], c["length"] or "短答", c["skeleton"])
+    s = "【参考题型，可能判错，以问题本身为准，不要在回答里提】%s（%s）\n【骨架】%s" % (c["type"], c["length"] or "短答", c["skeleton"])
     if c["answer"]:
         s += "\n【打磨过的回答，优先用它，按现场问法改口】\n" + c["answer"]
+    if c.get("gap"):
+        s += "\n（这题的真实原因或经历本人还没补：只照上面的说，不添感受、喜好、情节。）"
     if c["facts"]:
         s += "\n【相关档案（注意归属和红线）】\n" + c["facts"]
     return s
@@ -142,6 +150,7 @@ def check():
     ids = {p["id"] for p in d["proj"]}
     for a in d["ans"]:
         if a["type"] not in d["sk"]: bad.append("回答「%s」类型不对：%s" % (a["q"][0], a["type"]))
+        if len(a["text"]) < 20 or "待补" in a["text"] or "【" in a["text"]: bad.append("回答「%s」正文太短或混进了备注" % a["q"][0])
         bad += ["回答「%s」引用了不存在的档案 %s" % (a["q"][0], x) for x in a["proj"] if x not in ids]
     print("骨架 %d 类，档案 %d 份，打磨过的回答 %d 条" % (len(d["sk"]), len(d["proj"]), len(d["ans"])))
     print("\n".join(bad) if bad else "格式没问题")
@@ -157,6 +166,9 @@ if __name__ == "__main__":
         print(system(role))
     elif a and a[0] == "list":
         for x in _load()["ans"]: print("%-6s %-10s %s" % (x["type"], x["role"], x["q"][0]))
+    elif a and a[0] == "gaps":
+        for x in _load()["ans"]:
+            if x["gap"]: print("- %s：%s" % (x["q"][0], x["gap"]))
     elif a and a[0] == "check":
         sys.exit(0 if check() else 1)
     else:
