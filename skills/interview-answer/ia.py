@@ -104,7 +104,7 @@ def context(question, role="general", limit=1500):
                                           + 3 * bool(best[1] and p["id"] in best[1]["proj"])))
     named = [p for p in ps if _hits(p["kw"], ql)]
     pick = named[:2] or (ps[:2] if typ in ("项目深挖", "行为", "动机", "自我介绍") else [])
-    room, facts = limit, []
+    room, facts = min(limit, max(300, 1700 - len(out["answer"]))), []   # 每题总长压在 2000 字内，再长首字会慢
     for p in pick:
         body = re.sub(r"^- (id|关键词|适合): .*\n", "", p["text"], flags=re.M)[:room]
         if len(body) < 80:

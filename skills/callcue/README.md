@@ -52,3 +52,4 @@ tsx sh mac 'python -m pip install --user -i https://pypi.tuna.tsinghua.edu.cn/si
 
 ## 面试档案（12-26）
 面试模式的背景改用后勤「面试问答」的 interview-answer（`ia.system` 开场、每句对方的话附 `ia.context`），代替旧简历文件；档案在 ~/data/interview-kb，每次读最新的。通话背景里写了禁止外部辅助（`ia.blocked`）就整场拒答。对方问有没有用 AI、是不是看稿，只出“（这个请你自己如实回答，别照念）”。
+- 待做（模拟面试官解冻时）：mock 模式的 profile_files 还读旧简历 Da Ma.md（有“年化 46%”“自研”这类说法），解冻时改成 ia.system（a9013aa8 12-26 提醒）。
