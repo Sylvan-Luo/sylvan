@@ -1,6 +1,6 @@
 # pku-homework（命令 `hw`）
 
-北大教学网（Blackboard，course.pku.edu.cn）作业助手：找出要交的作业 → 下载题目和附件 → （由 Claude 完成作业）→ 在教学网上原样填表、截图 → 用户同意后提交并核对回执。
+某校教学网（Blackboard，course.pku.edu.cn）作业助手：找出要交的作业 → 下载题目和附件 → （由 Claude 完成作业）→ 在教学网上原样填表、截图 → 用户同意后提交并核对回执。
 
 ## 用法
 ```

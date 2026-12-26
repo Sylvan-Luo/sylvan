@@ -224,7 +224,7 @@ class Call:
             else:
                 prof = read_files(cfg, "profile_files", "interview")
             lt = time.localtime(); grade = lt.tm_year - 2024 + (1 if lt.tm_mon >= 9 else 0)
-            self.system = prof if self.blocked else (VI_PROMPT + "\n\n今天是 %s。老板 2024 年 9 月入学北大本科，现在读大%s（说年级以这里为准，资料里的年级可能是旧的）。" % (time.strftime("%Y-%m-%d"), "一二三四五"[max(0, min(grade, 5) - 1)]) +
+            self.system = prof if self.blocked else (VI_PROMPT + "\n\n今天是 %s。老板 2024 年 9 月入学某校本科，现在读大%s（说年级以这里为准，资料里的年级可能是旧的）。" % (time.strftime("%Y-%m-%d"), "一二三四五"[max(0, min(grade, 5) - 1)]) +
                            ("\n\n【岗位 JD】\n" + jd[:14000] if jd else "") +
                            ("\n\n【老板的补充说明（面试前填写）】\n" + opt["note"].strip() if opt.get("note", "").strip() else "") +
                            ("\n\n【这次投的定制简历（只能用这里和下面资料里有的事实）】\n" + resume if resume else "") +

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hw — 北大教学网（course.pku.edu.cn）作业：列出、读题下载、提交。
+"""hw — 某校教学网（course.pku.edu.cn）作业：列出、读题下载、提交。
 
   hw list [--all] [--todo]        作业列表（默认当前学期；--todo 只看未交且没过期的）
   hw show ID                      作业要求、附件、链接、已交记录

@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
-"""acct — 平台账号占用锁：同一个平台账号（闲鱼、BOSS、猎聘、小红书、北大邮箱……）同一时间只让一个员工“动手”
+"""acct — 平台账号占用锁：同一个平台账号（闲鱼、BOSS、猎聘、小红书、某校邮箱……）同一时间只让一个员工“动手”
 
   acct use 平台 [分钟=30] [--note 在做什么]   开始在这个账号上做写操作前占用（发消息、投递、发布商品、改资料、发帖…）。
                                             别人占着就失败（退出码 1），告诉你是谁、在做什么、什么时候到期——等一等或 boss peer 商量
@@ -9,7 +9,7 @@
   acct check 平台                           本会话能不能动这个账号（退出码 0=能），给脚本用
 
 只读（看页面、查消息、搜索）不用占。平台名随便写，自动归一：闲鱼/goofish/xianyu → 闲鱼，boss/zhipin/BOSS直聘 → BOSS，
-liepin → 猎聘，xhs/xiaohongshu → 小红书，163/北大邮箱/pku-mail → 北大邮箱。同一网站不同账号写成「小红书-新号」这样。
+liepin → 猎聘，xhs/xiaohongshu → 小红书，163/某校邮箱/pku-mail → 某校邮箱。同一网站不同账号写成「小红书-新号」这样。
 占用到期自动失效（默认 30 分钟，长活用 acct use 平台 120 或中途再 use 一次续期）。会话 = $PCWEB_SESSION 或 Claude 会话 id 前 8 位。
 登记在 mini 的 ~/.local/state/acct/claims.json。
 """
@@ -21,7 +21,7 @@ DIR = os.path.join(HOME, '.local', 'state', 'acct')
 DB = os.path.join(DIR, 'claims.json')
 SESS = (os.environ.get('PCWEB_SESSION') or os.environ.get('CLAUDE_CODE_SESSION_ID', '')[:8] or 'pid%d' % os.getppid())
 ALIAS = {'闲鱼': ['闲鱼', 'goofish', 'xianyu', '咸鱼'], 'BOSS': ['boss', 'zhipin', 'boss直聘', '直聘'], '猎聘': ['猎聘', 'liepin'],
-         '小红书': ['小红书', 'xhs', 'xiaohongshu', '小红薯'], '北大邮箱': ['北大邮箱', 'pku-mail', 'pkumail', '163', '邮箱', 'mail'],
+         '小红书': ['小红书', 'xhs', 'xiaohongshu', '小红薯'], '某校邮箱': ['某校邮箱', 'pku-mail', 'pkumail', '163', '邮箱', 'mail'],
          '智联': ['智联', 'zhaopin'], '前程无忧': ['前程无忧', '51job'], '电鸭': ['电鸭', 'eleduck'], '程序员客栈': ['程序员客栈', 'proginn'],
          'Freelancer': ['freelancer'], 'GitHub': ['github'], 'arXiv': ['arxiv'], '微信': ['微信', 'wechat', 'weixin', 'wx']}
 

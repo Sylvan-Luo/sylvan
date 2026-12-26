@@ -45,7 +45,7 @@ description: 远程操作用户自己的 Windows 电脑（也管笔记本合盖�
 
 ## 平台账号占用锁 acct、gpu 占用登记 gpulock
 - `acct use 平台 [分钟=30] --note "在做什么"` / `acct done [平台]` / `acct ls` / `acct check 平台`：同一个平台账号（闲鱼、BOSS、猎聘、小红书、
-  北大邮箱…）同一时间只让一个员工做写操作（发消息、投递、发布、改资料）。被占就失败并告诉你是谁、在做什么。只读不用占。
+  某校邮箱…）同一时间只让一个员工做写操作（发消息、投递、发布、改资料）。被占就失败并告诉你是谁、在做什么。只读不用占。
 - `gpulock claim 任务名 [小时=6] [--mem MB] [--note …] [--share]` / `gpulock release` / `gpulock status`：gpu 台式机的显存同一时间一个大任务。
   `gpups` 要跑 python/训练而别人占着时会提醒。
 
