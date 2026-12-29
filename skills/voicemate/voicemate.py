@@ -71,40 +71,123 @@ class TTSStream:
         except Exception: pass
 
 class Player:
-    """把 PCM 块放进队列，后台线程用默认扬声器播放；stop() 清空队列、马上静音。"""
+    """把 PCM 块放进环形缓冲，后台线程写给默认扬声器。
+    12-29 改（老板反馈卡顿有杂音）：原来声卡缓冲只有 50ms，识别/声纹/界面线程一卡就断流出咔哒声，打断时也是硬切。
+    现在：声卡缓冲 150ms 且一直写满；每段先攒 200ms（最多等 300ms）再开播；数据没跟上时把剩下的淡出、续上时淡入；
+    stop() 时把紧接着的 20ms 淡出写完再静音，不留咔哒声。每段结束记一行日志（等数据次数、声卡断流次数）。"""
+    SLICE = TTS_SR // 50                 # 20ms
+    DEV_BUF = int(TTS_SR * 0.15)         # 声卡缓冲 150ms
+    PRE, PRE_WAIT, IDLE = 0.20, 0.30, 1.5
+    FADE = TTS_SR // 200                 # 5ms
+
     def __init__(self, mute=False):
-        self.q, self.mute, self.gen, self.last_audio = queue.Queue(), mute, 0, 0.0
+        self.mute, self.gen, self.last_audio = mute, 0, 0.0
+        self.buf, self.nbuf, self.lock = [], 0, threading.Lock()
+        self.fade_out_req = False
         threading.Thread(target=self._run, daemon=True).start()
 
     @property
     def playing(self):
-        return not self.q.empty() or time.time() - self.last_audio < 0.4
+        return self.nbuf > 0 or time.time() - self.last_audio < 0.4
 
     def put(self, gen, pcm):
-        if gen == self.gen: self.q.put((gen, pcm))
+        if gen != self.gen or not pcm: return
+        if len(pcm) % 2: pcm = pcm[:-1]
+        import numpy as np
+        a = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768
+        with self.lock:
+            if gen != self.gen: return
+            if not self.buf: self.t_first = time.time()
+            self.buf.append(a); self.nbuf += len(a)
 
     def stop(self):
-        self.gen += 1
-        with self.q.mutex: self.q.queue.clear()
+        with self.lock:
+            self.gen += 1; self.fade_out_req = True
+
+    def _take(self, n):
+        """从缓冲取最多 n 个样本（持锁调用）。"""
+        import numpy as np
+        out, got = [], 0
+        while self.buf and got < n:
+            a = self.buf[0]; k = min(n - got, len(a))
+            out.append(a[:k]); got += k
+            if k == len(a): self.buf.pop(0)
+            else: self.buf[0] = a[k:]
+        self.nbuf -= got
+        return np.concatenate(out) if out else np.zeros(0, np.float32)
 
     def _run(self):
         import numpy as np, ctypes
         if self.mute:
             while True:
-                g, pcm = self.q.get(); self.last_audio = time.time()
+                time.sleep(0.02)
+                with self.lock:
+                    if self.nbuf: self._take(self.nbuf); self.last_audio = time.time()
+                    self.fade_out_req = False
         import soundcard as sc
         ctypes.windll.ole32.CoInitializeEx(None, 0)
+        try: ctypes.windll.kernel32.SetThreadPriority(ctypes.windll.kernel32.GetCurrentThread(), 2)   # THREAD_PRIORITY_HIGHEST
+        except Exception: pass
+        ramp_in = np.linspace(0, 1, self.FADE, dtype=np.float32)
+        zeros = np.zeros(self.SLICE, np.float32)
         while True:
             try:
                 spk = sc.default_speaker(); logf("voicemate 播放设备", spk.name)
-                with spk.player(samplerate=TTS_SR, channels=1, blocksize=1200) as p:
+                with spk.player(samplerate=TTS_SR, channels=1, blocksize=self.DEV_BUF) as p:
+                    state, silent_since, need_in, fresh = "idle", 0.0, True, False
+                    seg_t, seg_starve, seg_under = 0.0, 0, 0
                     while True:
-                        g, pcm = self.q.get()
-                        if g != self.gen: continue
-                        a = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768
-                        for i in range(0, len(a), 1200):            # 50ms 一片，打断时最多再响 50ms
-                            if g != self.gen: break
-                            p.play(a[i:i + 1200]); self.last_audio = time.time()
+                        with self.lock:
+                            stop_now = self.fade_out_req; self.fade_out_req = False
+                            if stop_now:
+                                tail = self._take(self.SLICE) if state == "play" else None
+                                self.buf, self.nbuf = [], 0
+                            n = self.nbuf
+                        if stop_now:
+                            if tail is not None and len(tail):
+                                p.play(tail * np.linspace(1, 0, len(tail), dtype=np.float32))
+                            if state != "idle":
+                                logf("voicemate 播放 本段 %.1fs 被打断 等数据 %d 次 声卡断流 %d 次" % (seg_t, seg_starve, seg_under))
+                            state, need_in, silent_since = ("gap", True, time.time()) if state != "idle" else ("idle", True, 0.0)
+                            fresh = True                      # 打断后的下一句算新的一段
+                            continue
+                        if state in ("idle", "gap"):
+                            if n == 0:
+                                if state == "gap":
+                                    if time.time() - silent_since > self.IDLE:
+                                        if not fresh: logf("voicemate 播放 本段 %.1fs 等数据 %d 次 声卡断流 %d 次" % (seg_t, seg_starve, seg_under))
+                                        state = "idle"
+                                    else:
+                                        p.play(zeros)            # 段内停顿：写静音保持声卡不断流
+                                        continue
+                                time.sleep(0.01); continue
+                            pre = self.PRE if state == "idle" else self.PRE / 2
+                            if n < pre * TTS_SR and time.time() - getattr(self, "t_first", 0) < self.PRE_WAIT:
+                                if state == "gap": p.play(zeros)
+                                else: time.sleep(0.01)
+                                continue
+                            if state == "idle" or fresh: seg_t, seg_starve, seg_under = 0.0, 0, 0
+                            else: seg_starve += 1          # 段内停了又续上：算一次“等数据”
+                            fresh = False
+                            state, need_in = "play", True
+                        # play
+                        with self.lock:
+                            a = self._take(self.SLICE) if self.nbuf >= self.SLICE else None
+                            if a is None:                     # 数据没跟上：剩下的淡出，转入段内停顿
+                                a = self._take(self.nbuf); starve = True
+                            else: starve = False
+                        if len(a):
+                            first_slice = need_in
+                            if need_in and len(a) >= self.FADE: a = a.copy(); a[:self.FADE] *= ramp_in
+                            need_in = False
+                            if starve and len(a) >= self.FADE: a = a.copy(); a[-self.FADE:] *= ramp_in[::-1]
+                            try:
+                                if not first_slice and p._render_available_frames() >= self.DEV_BUF - self.SLICE // 2: seg_under += 1
+                            except Exception: pass
+                            p.play(a); self.last_audio = time.time(); seg_t += len(a) / TTS_SR
+                        if starve:
+                            state, need_in, silent_since = "gap", True, time.time()
+                            with self.lock: self.t_first = time.time()
             except Exception as e:
                 logf("player", repr(e)); time.sleep(1)
 
@@ -453,15 +536,29 @@ class Core:
         if len(self.ubuf) > 16000 * 15 // max(1, len(frame)): del self.ubuf[:len(self.ubuf) // 3]
         self.asr.feed(frame)
 
+    STOPW = re.compile(r"停|等等|等一下|等会|别说了|打住|好了好了|闭嘴|安静")
+
+    def echo_window(self):
+        """助理在出声，或刚出完声 1.5 秒内（识别结果比声音晚到）：这时麦克风里很可能是自己的回声。"""
+        if self.iv: return False          # 面试模式不出声，也就没有回声：这里的规则一律不管面试模式（组长 12-29）
+        return self.player.playing or time.time() - self.player.last_audio < 1.5 or time.time() - self.speak_end < 1.2
+
     def is_echo(self, text):
-        """外放时麦克风会收到助理自己的声音：识别出的字大多在刚念的回复里，就当回声。"""
-        if not (self.player.playing or time.time() - self.speak_end < 1.2): return False
+        """外放时麦克风会收到助理自己的声音。12-29 改：回声常被识别成“扬征”“三生无”这种乱字，
+        原来只看和回复重合 60% 拦不住，助理一句话里把自己打断几次（老板听到卡顿、咔哒声）。
+        现在出声期间：叫停的话（停/等一下/别说了…）照停；不到 4 个字的一律不算插话；4 字以上和回复重合一半以上算回声。"""
+        if not self.echo_window(): return False
         t, ref = norm(text), norm(self.spoken)
-        if len(t) < 2 or not ref: return len(t) < 2
-        return sum(c in ref for c in t) / len(t) >= 0.6
+        if self.STOPW.search(t): return False
+        if len(t) < 4:
+            if t and t != getattr(self, "_short_last", ""): logf("voicemate 出声时短片段不算插话", t); self._short_last = t
+            return True
+        echo = bool(ref) and sum(c in ref for c in t) / len(t) >= 0.5
+        if echo and t != getattr(self, "_short_last", ""): logf("voicemate 出声时像回声不算插话", t[:20]); self._short_last = t
+        return echo
 
     def interrupt(self, why="", heard=""):
-        logf("voicemate interrupt", why, "听到:", heard[:30], "cue", self.cue_id)
+        logf("voicemate interrupt", why, "听到:", heard[:30], "cue", self.cue_id, "出声中" if self.player.playing else "")
         if self.cue_id is not None: self.drop.add(self.cue_id)
         self.player.stop()
         if self.tts: self.tts.cancel(); self.tts = None
@@ -479,11 +576,16 @@ class Core:
             if text: self._iv_mic(text)
             return
         if not text or self.is_echo(text): return
-        if self.player.playing or self.tts: self.interrupt("", text)
-        self.t_user_end, self.t_first_audio = time.time(), None
+        echo_win = self.echo_window()
         frames, self.ubuf = self.ubuf, []
         try: spk = self.spk.identify(utter_audio(frames))
         except Exception as e: logf("声纹识别失败", repr(e)); spk = {"level": "stranger", "name": "没认出", "score": None}
+        if echo_win and OWNER in self.spk.prints and spk.get("level") not in ("boss", "maybe") and not self.STOPW.search(norm(text)):
+            logf("voicemate 出声时听到非老板声音，当回声丢掉", text[:20], spk.get("level"), spk.get("score"))
+            self.ui("status", "没认出是你的声音（可能是我自己的回声），这句没处理：“%s”——是你说的就再说一遍或打字" % text[:15])
+            return
+        if self.player.playing or self.tts: self.interrupt("", text)
+        self.t_user_end, self.t_first_audio = time.time(), None
         self.ui("me", (text, spk))
         if not self.link.send({"t": "text", "who": "me", "text": text, "spk": spk}):
             self.backlog.append(text); self.ui("status", "还在连大脑，这句话连上后马上回答"); return
