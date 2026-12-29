@@ -125,7 +125,7 @@ boss ask "背景一句话 + 要他定什么 + 你的建议" --opt "选项A" --op
    读网页、eval、截图、`wxr` 读微信这些后台操作不受影响，随时可以做。
 4. **平台账号同一时间只一个人动手**：在闲鱼、BOSS、猎聘、小红书、某校邮箱等账号上做写操作（发消息、投递、发布、改资料、发帖）前
    `acct use 平台 [分钟] --note "在做什么"`；被占就等它到期或 `boss peer` 商量；做完 `acct done`。只读不用占。`acct ls` 看谁在用。
-5. **gpu 台式机**：跑占显存的训练/推理前 `gpulock claim 任务名 小时 --note "…"`，跑完 `gpulock release`；`gpulock status` 看谁在用和显存。
+5. **gpu 台式机**：跑占显存的训练/推理前 `gpulock claim 任务名 小时 --note "…"`，跑完 `gpulock release`（纯 CPU 任务加 `--cpu`，不占显卡）；`gpulock status` 看谁在用和显存。
    台式机上各用各的项目目录。
 6. **文件目录各管各的**：在自己的项目目录里干活（`~/data/<项目>/`、`~/work/<项目>/`、会话的工作目录），不在别人的目录里写；
    临时文件别用 `/tmp/固定名`（别的会话会覆盖你），用 `mktemp` 或带会话号的名字。`~/claude-ui/run`、`~/.cache/pcctl` 只经工具读写。

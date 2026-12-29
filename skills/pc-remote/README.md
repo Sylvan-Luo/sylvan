@@ -80,7 +80,7 @@ pcwait [分钟=180]           # 等笔记本能连上（合盖睡着、断线时
 - `wx`（~/tools/wechat/wx）：send/sendfile/addfriend/read/show/hide 外面套 `pcctl held || pcctl lock … ; pcctl unlock`；
   笔记本 wxagent 的自动“从托盘打开微信”在有员工前台片段时不动。
 - `acct`：平台账号占用锁，登记 `~/.local/state/acct/claims.json`（flock），默认 30 分钟到期，显示占用者的会话名（custom-title）。
-- `gpulock`：gpu 占用登记 `~/.local/state/gpulock/claims.json`，`--share --mem` 合计 ≤ 3500 MB 才允许同时跑；`gpups` 跑 python/训练且别人占着时提醒。
+- `gpulock`：gpu 占用登记 `~/.local/state/gpulock/claims.json`，`--share --mem` 合计 ≤ 3500 MB 才允许同时跑；`--cpu` 登记纯 CPU 任务（不算显存、不挡人也不被挡；12-28）；不写 --share/--cpu 仍是独占；测试用 `GPULOCK_DB=临时文件`；`gpups` 跑 python/训练且别人占着时提醒。
 - 已知限制：桌面助手同一时间最多 8 条 tsx 命令、笔记本 CPU 常满（12-07 实测 100%、可用内存 0.5 GB）→ 每条 tsx 命令十几到几十秒；
   pku-homework 的 cdp.ps1 和 ~/data/cfa/topdf.sh 用 `/json/new` 在“最近的窗口”里开标签（会切换那个窗口当前显示的标签，不影响 CDP 操作）。
 
