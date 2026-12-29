@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""meetnote — 会议记录：笔记本录音（会议声音 + 麦克风），mini 本地转写，会话里整理成纪要。
+  meetnote install         把录音程序装到笔记本（%LOCALAPPDATA%\\meetnote），并在桌面「05 代码项目/会议记录」放「开始会议记录.cmd」
+  meetnote start / stop    远程开始 / 结束录音（平时老板自己双击桌面的快捷方式）
+  meetnote ls              笔记本上有哪些会话、状态
+  meetnote sync            把录好的段拉到 mini 并转写，等转写完（会话在 ~/data/tools/meetnote/sessions/<开始时间>/transcript.md）
+  meetnote poll            给 cui-watch check 用：同 sync，但只在某场会议录完且转写齐了时打印一行
+  meetnote clean 会话      删掉这场的录音（笔记本和 mini 两边；转写和纪要保留）"""
+import sys, os, json, subprocess, glob, shutil, fcntl, time
+H = os.path.dirname(os.path.realpath(__file__)); DATA = os.path.expanduser('~/data/tools/meetnote/sessions'); HOST = os.environ.get('MEETNOTE_HOST', 'mac')
+if not os.environ.get('CLAUDEHUB_WINDOW') and os.path.exists(os.path.expanduser('~/claude-ui/shim/tsx')): os.environ['PATH'] = os.path.expanduser('~/claude-ui/shim') + ':' + os.environ['PATH']
+def ps(script, timeout=120):
+    r = subprocess.run(['tsx', 'sh', HOST, '--timeout', str(timeout)], input=script, capture_output=True, text=True, timeout=timeout + 30)
+    if r.returncode: raise SystemExit('笔记本命令失败：' + (r.stderr or r.stdout)[-300:])
+    return r.stdout
+LIST = r'''
+$root = "$env:LOCALAPPDATA\meetnote\sessions"; $ack = @(ACK)
+foreach ($a in $ack) { $p = Join-Path $root $a; if (Test-Path $p) { $s = Join-Path (Split-Path $p) 'sent'; New-Item -ItemType Directory -Force $s | Out-Null; Get-ChildItem $p -File | Move-Item -Destination $s -Force; Remove-Item $p -Recurse -Force } }
+$res = @()
+if (Test-Path $root) { foreach ($sd in Get-ChildItem $root -Directory) {
+  $d = $sd.FullName; $done = Test-Path (Join-Path $d 'done')
+  if (-not (Test-Path (Join-Path $d 'out'))) { continue }
+  $new = @(Get-ChildItem (Join-Path $d 'out') -File -Filter *.wav)
+  if ($new.Count -gt 0 -and MOVE) { $b = Join-Path $d ('batch_' + [DateTimeOffset]::Now.ToUnixTimeMilliseconds()); New-Item -ItemType Directory $b | Out-Null; $new | Move-Item -Destination $b }
+  $bs = @(); foreach ($b in Get-ChildItem $d -Directory -Filter 'batch_*') { $bs += @{ name = $b.Name; files = @(Get-ChildItem $b.FullName -File | ForEach-Object { @{ n = $_.Name; s = $_.Length } }) } }
+  $st = $null; $sf = Join-Path $d 'status.json'; if (Test-Path $sf) { $st = Get-Content $sf -Raw -Encoding UTF8 | ConvertFrom-Json }
+  $res += @{ sid = $sd.Name; done = $done; waiting = $new.Count; batches = $bs; status = $st; path = $d }
+} }
+'JSON:' + (ConvertTo-Json @($res) -Depth 6 -Compress)
+'''
+def listing(ack=(), move=True):
+    out = ps(LIST.replace('ACK', ','.join("'%s'" % a for a in ack)).replace('MOVE', '$true' if move else '$false'))
+    j = json.loads(out[out.index('JSON:') + 5:].strip().split('\n')[0]); return j if isinstance(j, list) else [j]
+def sync(quiet=False, wait=False):
+    lock = open(os.path.expanduser('~/data/tools/meetnote/.lock'), 'w')
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: return []
+    ackf = os.path.expanduser('~/data/tools/meetnote/.ack'); ack = open(ackf).read().split() if os.path.exists(ackf) else []
+    S = listing(ack); open(ackf, 'w').write(''); msgs = []; acked = []
+    for s in S:
+        d = f"{DATA}/{s['sid']}"; os.makedirs(d + '/audio', exist_ok=True)
+        if os.path.exists(d + '/.cleaned'): continue
+        if os.path.exists(d + '/.complete') and not s['batches']: continue
+        for b in s['batches']:
+            shutil.rmtree(f"{d}/in", ignore_errors=True); os.makedirs(d + '/in')
+            subprocess.run(['tsx', 'pull', HOST, s['path'] + '\\' + b['name'], '-d', d + '/in'], capture_output=True, text=True, timeout=1800)
+            got = {os.path.basename(p): os.path.getsize(p) for p in glob.glob(f"{d}/in/**/*.wav", recursive=True)}
+            if all(got.get(f['n']) == f['s'] for f in b['files']):
+                for p in glob.glob(f"{d}/in/**/*.wav", recursive=True): os.replace(p, f"{d}/audio/{os.path.basename(p)}")
+                acked.append(s['sid'] + '/' + b['name'])
+            elif not quiet: print('没拉全，下次重试：', s['sid'], b['name'])
+        shutil.rmtree(f"{d}/in", ignore_errors=True)
+        complete = s['done'] and all((s['sid'] + '/' + b['name']) in acked for b in s['batches'])
+        if complete: open(d + '/.complete', 'w').write(json.dumps(s.get('status') or {}))
+    if acked: open(ackf, 'w').write('\n'.join(acked)); listing(acked, move=False); open(ackf, 'w').write('')
+    for d in sorted(glob.glob(DATA + '/*')):                 # 转写放到后台排队（mlxq），不占着哨兵；录完且转写齐了才报
+        sid = os.path.basename(d); wavs = glob.glob(d + '/audio/*.wav'); complete = os.path.exists(d + '/.complete')
+        if os.path.exists(d + '/.cleaned') or os.path.exists(d + '/.notified'): continue
+        pend = [p for p in wavs if not os.path.exists(f"{d}/asr/{os.path.basename(p)}.json")]
+        if pend or (complete and not os.path.exists(d + '/.final')):
+            pr = subprocess.Popen([sys.executable, os.path.realpath(__file__), '_asr', d], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            if wait: pr.wait()
+        if complete and os.path.exists(d + '/.final'):
+            open(d + '/.notified', 'w').write(''); st = json.load(open(d + '/.complete')); mins = (st.get('now', 0) - st.get('start', 0)) / 60
+            msgs.append(f"会议 {sid} 录完了（约 {mins:.0f} 分钟，{len(wavs)} 段），转写在 {d}/transcript.md" if wavs else f"会议 {sid} 结束了，但没有录到声音")
+        elif not quiet: print(sid, '已录完，转写中' if complete else '录音中', f"本地 {len(wavs)} 段，待转写 {len(pend)}")
+    return msgs
+def asr(d):
+    lock = open(d + '/.asr.lock', 'w')
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: return
+    final = os.path.exists(d + '/.complete')
+    r = subprocess.run(['mlxq', 'run', 'meetnote转写', '--', os.path.expanduser('~/.venvs/callcue/bin/python'), H + '/transcribe.py', d] + (['--final'] if final else []), capture_output=True, text=True)
+    open(d + '/asr.log', 'a').write(time.strftime('%m-%d %H:%M:%S ') + f"rc={r.returncode} {(r.stdout + r.stderr)[-400:]}\n")
+    if final and r.returncode == 0: open(d + '/.final', 'w').write('')
+def main():
+    a = sys.argv[1:] or ['-h']; os.makedirs(DATA, exist_ok=True)
+    if a[0] == 'install':
+        subprocess.run(['tsx', 'sh', HOST, 'New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\\meetnote" | Out-Null; python -c "import soundcard, numpy"; "$env:LOCALAPPDATA\\meetnote"'], check=True)
+        dst = ps('"$env:LOCALAPPDATA\\meetnote"').strip().split('\n')[-1].strip()
+        subprocess.run(['tsx', 'push', HOST, '-f', H + '/client/meetnote_rec.py', '-d', dst], check=True)
+        subprocess.run(['desk', 'put', H + '/client/开始会议记录.cmd', '-c', '代码项目/会议记录', '-f'], check=True)
+    elif a[0] == 'start':
+        print(ps('''$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ('"' + (Get-Command pythonw).Source + '" "' + $env:LOCALAPPDATA + '\\meetnote\\meetnote_rec.py"' + ' %s') }; "pid " + $r.ProcessId + " rc " + $r.ReturnValue''' % ' '.join(a[1:])))
+    elif a[0] == 'stop':
+        print(ps('''$f = "$env:LOCALAPPDATA\\meetnote\\running.json"; if (Test-Path $f) { $j = Get-Content $f -Raw | ConvertFrom-Json; New-Item -ItemType File -Force ("$env:LOCALAPPDATA\\meetnote\\sessions\\" + $j.sid + "\\stop") | Out-Null; "已通知结束 " + $j.sid } else { "没有在录" }'''))
+    elif a[0] == 'ls':
+        for s in listing(move=False): print(s['sid'], '已结束' if s['done'] else '录音中', '待拉', s['waiting'], json.dumps((s.get('status') or {}).get('ch', {}), ensure_ascii=False))
+    elif a[0] == 'sync': [print(m) for m in sync(wait=True)]
+    elif a[0] == '_asr': asr(a[1])
+    elif a[0] == 'poll':
+        try: [print(m) for m in sync(quiet=True)]
+        except (SystemExit, subprocess.TimeoutExpired): pass      # 笔记本暂时连不上：下次再来
+    elif a[0] == 'clean':
+        d = f"{DATA}/{a[1]}"; assert os.path.isdir(d), '没有这场'; shutil.rmtree(d + '/audio', ignore_errors=True); open(d + '/.cleaned', 'w').write('')
+        print(ps('$p = "$env:LOCALAPPDATA\\meetnote\\sessions\\%s"; if (Test-Path $p) { Remove-Item $p -Recurse -Force; "笔记本上的录音已删" }' % a[1]))
+    else: print(__doc__)
+main()
