@@ -18,8 +18,8 @@ def logf(d, *a):
     except Exception: pass
 
 class Chan:
-    def __init__(self, ch, d):
-        self.ch, self.d, self.buf, self.t0, self.n, self.seq = ch, d, [], None, 0, 0
+    def __init__(self, ch, d, base=0):
+        self.ch, self.d, self.buf, self.t0, self.n, self.seq, self.alive = ch, d, [], None, 0, base, True
         self.level, self.last_sound, self.dev, self.err, self.saved, self.lock, self.ref = 0.0, 0.0, "", "", 0, threading.Lock(), 0.0
     def feed(self, x, now):
         import numpy as np
@@ -46,12 +46,43 @@ class Chan:
         with wave.open(tmp, "wb") as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes(a.tobytes())
         os.replace(tmp, os.path.join(self.d, "out", name)); self.saved += 1
 
-def capture(c, stop):
+class Group:
+    """会议声音：每个播放设备各录一路。通话软件常把声音放到“通信设备”（比如蓝牙耳机的 Hands-Free），不一定是默认播放设备；
+    2026-12-30 只录默认设备，一场腾讯会议别人的声音全没录到。"""
+    ch = "sys"
+    def __init__(self, d): self.d, self.m, self.t0 = d, {}, time.time()
+    level = property(lambda s: max([c.level for c in s.m.values() if c.alive] or [0.0]))
+    last_sound = property(lambda s: max([c.last_sound for c in s.m.values()] + [s.t0]), lambda s, v: setattr(s, "t0", v))
+    saved = property(lambda s: sum(c.saved for c in s.m.values()))
+    dev = property(lambda s: " + ".join(c.dev for c in s.m.values() if c.alive and c.dev))
+    err = property(lambda s: "" if any(c.alive and not c.err for c in s.m.values()) else ([c.err for c in s.m.values() if c.err] or ["没找到播放设备"])[0])
+    def cut(self):
+        for c in list(self.m.values()): c.cut()
+
+def scan(g, stop):
+    """每 5 秒看一遍有哪些播放设备，新出现的（中途连上的耳机）就加录一路。"""
+    import soundcard as sc
+    ctypes.windll.ole32.CoInitializeEx(None, 0)
+    while not stop.is_set():
+        try:
+            for dv in sc.all_microphones(include_loopback=True):
+                if not dv.isloopback: continue
+                c = g.m.get(dv.id)
+                if c is not None and c.alive: continue
+                if c is None: c = g.m[dv.id] = Chan("sys", g.d, base=1000 * len(g.m)); c.last_sound = g.t0
+                c.alive = True; threading.Thread(target=capture, args=(c, stop, dv.id), daemon=True).start()
+        except Exception as e:
+            logf(g.d, "sys", "找设备出错", repr(e))
+        stop.wait(5)
+
+def capture(c, stop, dev_id=None):
     import numpy as np, soundcard as sc
     ctypes.windll.ole32.CoInitializeEx(None, 0)
     while not stop.is_set():
         try:
-            dev = sc.get_microphone(id=str(sc.default_speaker().name), include_loopback=True) if c.ch == "sys" else sc.default_microphone()
+            if dev_id is not None and dev_id not in [x.id for x in sc.all_microphones(include_loopback=True)]:
+                logf(c.d, c.ch, "设备没了", c.dev); c.level = 0.0; c.alive = False; return
+            dev = sc.get_microphone(id=dev_id, include_loopback=True) if dev_id is not None else sc.default_microphone()
             c.dev = dev.name; c.err = ""; logf(c.d, c.ch, "设备", dev.name)
             with dev.recorder(samplerate=SR, blocksize=BLK) as r:
                 last, chk = time.time(), time.time()
@@ -62,8 +93,7 @@ def capture(c, stop):
                     c.feed((d.mean(axis=1) if d.ndim == 2 else d).astype(np.float32), now)
                     if now - chk > 5:                         # 换了耳机/默认设备就重开
                         chk = now
-                        cur = sc.default_speaker().name if c.ch == "sys" else sc.default_microphone().name
-                        if cur != dev.name: break
+                        if dev_id is None and sc.default_microphone().name != dev.name: break
             c.cut()
         except Exception as e:
             c.err = str(e)[:80]; logf(c.d, c.ch, "出错", repr(e)); c.cut(); time.sleep(2)
@@ -89,8 +119,9 @@ def main():
     sid = time.strftime("%Y%m%d-%H%M%S"); d = os.path.join(ROOT, "sessions", sid)
     for s in ("tmp", "out"): os.makedirs(os.path.join(d, s), exist_ok=True)
     json.dump({"pid": os.getpid(), "sid": sid}, open(runf, "w"))
-    stop = threading.Event(); t_start = time.time(); ch = {k: Chan(k, d) for k in ("sys", "mic")}
-    for c in ch.values(): c.last_sound = t_start; threading.Thread(target=capture, args=(c, stop), daemon=True).start()
+    stop = threading.Event(); t_start = time.time(); ch = {"sys": Group(d), "mic": Chan("mic", d)}
+    ch["mic"].last_sound = t_start; threading.Thread(target=capture, args=(ch["mic"], stop), daemon=True).start()
+    threading.Thread(target=scan, args=(ch["sys"], stop), daemon=True).start()
     why = [""]
     def status(final=False):
         st = {"sid": sid, "start": t_start, "now": time.time(), "final": final, "why": why[0],
