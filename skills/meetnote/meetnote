@@ -78,7 +78,8 @@ def main():
     if a[0] == 'install':
         subprocess.run(['tsx', 'sh', HOST, 'New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\\meetnote" | Out-Null; python -c "import soundcard, numpy"; "$env:LOCALAPPDATA\\meetnote"'], check=True)
         dst = ps('"$env:LOCALAPPDATA\\meetnote"').strip().split('\n')[-1].strip()
-        subprocess.run(['tsx', 'push', HOST, '-f', H + '/client/meetnote_rec.py', '-d', dst], check=True)
+        for f in (H + '/client/meetnote_rec.py', H + '/client/meetnote_vad.py', os.path.expanduser('~/data/tools/meetnote/models/silero_vad.onnx')):   # 人声检测模型不进仓库
+            subprocess.run(['tsx', 'push', HOST, '-f', f, '-d', dst], check=True)
         subprocess.run(['desk', 'put', H + '/client/开始会议记录.cmd', '-c', '代码项目/会议记录', '-f'], check=True)
     elif a[0] == 'start':
         print(ps('''$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ('"' + (Get-Command pythonw).Source + '" "' + $env:LOCALAPPDATA + '\\meetnote\\meetnote_rec.py"' + ' %s') }; "pid " + $r.ProcessId + " rc " + $r.ReturnValue''' % ' '.join(a[1:])))

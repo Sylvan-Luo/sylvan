@@ -5,6 +5,8 @@
 目录：%LOCALAPPDATA%\\meetnote\\sessions\\<开始时间>\\ out\\ch_序号_起始毫秒.wav（16k 单声道），status.json，done（结束标记），stop（放进来就结束）
 不联网、不识别，只录音。"""
 import sys, os, time, json, threading, wave, ctypes
+try: import meetnote_vad       # 人声检测（同目录，Silero VAD）；缺了就不检测
+except Exception: meetnote_vad = None
 SR, BLK = 16000, 1600                      # 100 ms 一块
 MIN_S, MAX_S = 45, 75                      # 每段 45–75 秒，过了 45 秒遇到安静处就切
 FLOOR = {"sys": 1e-5, "mic": 1e-3}         # 低于这个峰值算没声音。会议声音那路跟着系统音量变小（静音时是 0），所以门槛很低、存盘前再放大
@@ -21,9 +23,13 @@ class Chan:
     def __init__(self, ch, d, base=0):
         self.ch, self.d, self.buf, self.t0, self.n, self.seq, self.alive = ch, d, [], None, 0, base, True
         self.level, self.last_sound, self.dev, self.err, self.saved, self.lock, self.ref = 0.0, 0.0, "", "", 0, threading.Lock(), 0.0
+        self.meter, self.skipped = (meetnote_vad.SpeechMeter() if meetnote_vad else None), 0
+    def speech(self, window):
+        return self.meter.speech(window) if self.meter else None
     def feed(self, x, now):
         import numpy as np
         rms = float(np.sqrt((x * x).mean() + 1e-12)); self.level = rms
+        if self.meter: self.meter.feed(x * min(300.0, max(1.0, 0.1 / max(self.ref, 1e-6))), now)   # 系统音量小也能检：按这一路的音量放大再检
         if float(np.abs(x).max()) > FLOOR[self.ch]: self.last_sound = now
         self.ref = max(self.ref * 0.9995, rms)
         with self.lock:
@@ -38,6 +44,8 @@ class Chan:
         if not buf: return
         a = np.concatenate(buf); pk = float(np.abs(a).max())
         if pk < FLOOR[self.ch] / (1 if self.ch == "sys" else 3): return        # 整段没声音，不存
+        sp = self.speech(len(a) / SR + 1.5)        # 只记日志、照常存：人声检测会漏判时宁可多存
+        if sp is not None and sp < 0.3: self.skipped += 1; logf(self.d, self.ch, self.dev, "段 %d 没听到人声（%.0f 秒，峰值 %.4f）" % (self.seq + 1, len(a) / SR, pk))
         gain = 0.3 / pk if (self.ch == "sys" and pk < 0.05) else 1.0           # 系统音量开得小时放大再存
         if gain != 1.0: logf(self.d, self.ch, "段", self.seq + 1, "放大", round(gain, 1))
         a = (np.clip(a * gain, -1, 1) * 32767).astype(np.int16)
@@ -47,32 +55,39 @@ class Chan:
         os.replace(tmp, os.path.join(self.d, "out", name)); self.saved += 1
 
 class Group:
-    """会议声音：每个播放设备各录一路。通话软件常把声音放到“通信设备”（比如蓝牙耳机的 Hands-Free），不一定是默认播放设备；
-    2026-12-30 只录默认设备，一场腾讯会议别人的声音全没录到。"""
-    ch = "sys"
-    def __init__(self, d): self.d, self.m, self.t0 = d, {}, time.time()
+    """会议声音：每个播放设备各录一路；我的麦克风：每个录音设备各录一路。通话软件常用“通信设备”（比如蓝牙耳机的 Hands-Free
+    扬声器和麦克风），不一定是默认设备；2026-12-30 只录默认设备，一场腾讯会议别人的声音和老板耳机麦克风里的话全没录到。
+    多路同时录到同一句时，mini 转写（transcribe.py build）去重。"""
+    def __init__(self, d, ch="sys"): self.d, self.m, self.t0, self.ch = d, {}, time.time(), ch
+    skipped = property(lambda s: sum(c.skipped for c in s.m.values()))
+    def speech(self, window):
+        v = [c.speech(window) for c in s_alive(self)]
+        v = [x for x in v if x is not None]
+        return max(v) if v else None
     level = property(lambda s: max([c.level for c in s.m.values() if c.alive] or [0.0]))
     last_sound = property(lambda s: max([c.last_sound for c in s.m.values()] + [s.t0]), lambda s, v: setattr(s, "t0", v))
     saved = property(lambda s: sum(c.saved for c in s.m.values()))
     dev = property(lambda s: " + ".join(c.dev for c in s.m.values() if c.alive and c.dev))
-    err = property(lambda s: "" if any(c.alive and not c.err for c in s.m.values()) else ([c.err for c in s.m.values() if c.err] or ["没找到播放设备"])[0])
+    err = property(lambda s: "" if any(c.alive and not c.err for c in s.m.values()) else ([c.err for c in s.m.values() if c.err] or ["没找到播放设备" if s.ch == "sys" else "没找到录音设备"])[0])
     def cut(self):
         for c in list(self.m.values()): c.cut()
 
+def s_alive(g): return [c for c in g.m.values() if c.alive]
+
 def scan(g, stop):
-    """每 5 秒看一遍有哪些播放设备，新出现的（中途连上的耳机）就加录一路。"""
+    """每 5 秒看一遍有哪些播放（会议声音）/录音（我的麦克风）设备，新出现的（中途连上的耳机）就加录一路。"""
     import soundcard as sc
     ctypes.windll.ole32.CoInitializeEx(None, 0)
     while not stop.is_set():
         try:
             for dv in sc.all_microphones(include_loopback=True):
-                if not dv.isloopback: continue
+                if bool(dv.isloopback) != (g.ch == "sys"): continue
                 c = g.m.get(dv.id)
                 if c is not None and c.alive: continue
-                if c is None: c = g.m[dv.id] = Chan("sys", g.d, base=1000 * len(g.m)); c.last_sound = g.t0
+                if c is None: c = g.m[dv.id] = Chan(g.ch, g.d, base=1000 * len(g.m)); c.last_sound = g.t0
                 c.alive = True; threading.Thread(target=capture, args=(c, stop, dv.id), daemon=True).start()
         except Exception as e:
-            logf(g.d, "sys", "找设备出错", repr(e))
+            logf(g.d, g.ch, "找设备出错", repr(e))
         stop.wait(5)
 
 def capture(c, stop, dev_id=None):
@@ -99,6 +114,17 @@ def capture(c, stop, dev_id=None):
             c.err = str(e)[:80]; logf(c.d, c.ch, "出错", repr(e)); c.cut(); time.sleep(2)
     c.cut()
 
+HINT_WIN = {"sys": 180, "mic": 300}      # 有声音却这么多秒没检出人声就提示
+
+def no_voice_hint(ch, el):
+    """12-30 那场“会议声音”一直有电平、其实只有底噪，窗口照样显示“已存 N 段”。现在有声音却没检出人声时给提示。"""
+    out = []
+    for k, win, txt in (("sys", HINT_WIN["sys"], "⚠ 会议声音近 3 分钟有声音但没听到人声：别人在说话时还这样，就是没录到（检查耳机、会议软件的扬声器）"),
+                        ("mic", HINT_WIN["mic"], "⚠ 麦克风近 5 分钟没听到你说话：你说过话还这样，就是没录到（检查耳机麦克风）")):
+        c = ch[k]; sp = c.speech(win)
+        if sp is not None and el > win and time.time() - c.last_sound < 20 and sp < 0.5: out.append(txt)
+    return "\n".join(out)
+
 def alive(pid):
     h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
     if not h: return False
@@ -119,13 +145,13 @@ def main():
     sid = time.strftime("%Y%m%d-%H%M%S"); d = os.path.join(ROOT, "sessions", sid)
     for s in ("tmp", "out"): os.makedirs(os.path.join(d, s), exist_ok=True)
     json.dump({"pid": os.getpid(), "sid": sid}, open(runf, "w"))
-    stop = threading.Event(); t_start = time.time(); ch = {"sys": Group(d), "mic": Chan("mic", d)}
-    ch["mic"].last_sound = t_start; threading.Thread(target=capture, args=(ch["mic"], stop), daemon=True).start()
-    threading.Thread(target=scan, args=(ch["sys"], stop), daemon=True).start()
+    stop = threading.Event(); t_start = time.time(); ch = {"sys": Group(d, "sys"), "mic": Group(d, "mic")}
+    for g in ch.values(): threading.Thread(target=scan, args=(g, stop), daemon=True).start()
     why = [""]
     def status(final=False):
         st = {"sid": sid, "start": t_start, "now": time.time(), "final": final, "why": why[0],
-              "ch": {k: {"dev": c.dev, "err": c.err, "saved": c.saved, "level": round(c.level, 6), "quiet_s": round(time.time() - c.last_sound)} for k, c in ch.items()}}
+              "ch": {k: {"dev": c.dev, "err": c.err, "saved": c.saved, "level": round(c.level, 6), "quiet_s": round(time.time() - c.last_sound),
+                         "speech_3m": (lambda v: None if v is None else round(v, 1))(c.speech(HINT_WIN["sys"])), "devs": [x.dev for x in s_alive(c)]} for k, c in ch.items()}, "hint": no_voice_hint(ch, time.time() - t_start)}
         try:
             tmp = os.path.join(d, "status.tmp"); json.dump(st, open(tmp, "w", encoding="utf-8"), ensure_ascii=False); os.replace(tmp, os.path.join(d, "status.json"))
         except Exception: pass
@@ -145,7 +171,7 @@ def main():
         while not should_stop(): time.sleep(1); status()
         finish(); print(sid); return 0
     import tkinter as tk
-    root = tk.Tk(); root.title("会议记录"); root.geometry("340x175+40+40"); root.resizable(False, False)
+    root = tk.Tk(); root.title("会议记录"); root.geometry("340x215+40+40"); root.resizable(False, False)
     if "--min" in sys.argv: root.iconify()          # 测试用：最小化启动，不抢前台
     head = tk.Label(root, text="● 正在记录 00:00:00", font=("Microsoft YaHei UI", 13, "bold"), fg="#b3261e"); head.pack(pady=(10, 2))
     rows = {}
@@ -157,7 +183,8 @@ def main():
     def end():
         if not why[0]: why[0] = "手动结束"
         head.config(text="正在收尾…", fg="#333"); root.update(); finish(); root.destroy()
-    tk.Button(root, text="结束并整理", command=end, font=("Microsoft YaHei UI", 10)).pack(pady=8)
+    hint = tk.Label(root, text="", font=("Microsoft YaHei UI", 8), fg="#b3261e", wraplength=320, justify="left"); hint.pack(fill="x", padx=10)
+    tk.Button(root, text="结束并整理", command=end, font=("Microsoft YaHei UI", 10)).pack(pady=6)
     root.protocol("WM_DELETE_WINDOW", end); tick = [0]
     def upd():
         el = int(time.time() - t_start); head.config(text="● 正在记录 %02d:%02d:%02d" % (el // 3600, el // 60 % 60, el % 60))
@@ -165,6 +192,7 @@ def main():
             c = ch[k]; import math; w = int(120 * min(1.0, max(0.0, (20 * math.log10(c.level + 1e-9) + (100 if k == "sys" else 70)) / (100 if k == "sys" else 70)))); cv.coords(bar, 0, 0, w, 10)
             q = time.time() - c.last_sound
             lab.config(text=("出错：" + c.err[:14]) if c.err else (("%d 秒没声音" % q + ("（电脑静音了？）" if k == "sys" and q > 60 else "")) if q > 20 else "已存 %d 段" % c.saved), fg="#b3261e" if (c.err or q > 120) else "#666")
+        hint.config(text=no_voice_hint(ch, time.time() - t_start))
         tick[0] += 1
         if tick[0] % 10 == 0: status()
         if should_stop(): end(); return

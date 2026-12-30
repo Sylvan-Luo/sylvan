@@ -58,12 +58,29 @@ def main():
                 if segs: prev[ch] = ''.join(x['text'] for x in segs)
             json.dump(dict(ch=ch, t0=t0, dur=len(a) / SR, segs=segs, **info), open(f'{d}/asr/{os.path.basename(p)}.json', 'w'), ensure_ascii=False)
     build(d); print(len(todo))
+def dedup(S):
+    """12-30 起会议声音、麦克风都是每个设备各录一路（蓝牙耳机 Hands-Free 和默认设备同时录），同一句话可能录到两遍：
+    同一路、时间重叠过半、文字相近的只留字多的那条。"""
+    from difflib import SequenceMatcher
+    out = []
+    for it in S:
+        s, e, ch, tx = it; dup = False
+        for j in range(len(out) - 1, -1, -1):
+            s2, e2, ch2, tx2 = out[j]
+            if e2 < s - 30: break
+            if ch2 != ch: continue
+            ov = min(e, e2) - max(s, s2)
+            if ov > 0.5 * max(0.3, min(e - s, e2 - s2)) and SequenceMatcher(None, tx, tx2).ratio() > 0.5:
+                if len(tx) > len(tx2): out[j] = it
+                dup = True; break
+        if not dup: out.append(it)
+    return out
 def build(d):
     S = []
     for f in glob.glob(f'{d}/asr/*.json'):
         j = json.load(open(f)); S += [(j['t0'] + s['s'], j['t0'] + s['e'], j['ch'], s['text']) for s in j['segs']]
     if not S: return
-    S.sort(); files = glob.glob(f'{d}/audio/*.wav'); t00 = min(meta(p)[1] for p in files); paras = []
+    S = dedup(sorted(S)); files = glob.glob(f'{d}/audio/*.wav'); t00 = min(meta(p)[1] for p in files); paras = []
     for s, e, ch, tx in S:
         if paras and paras[-1][2] == ch and s - paras[-1][1] < 2.5 and len(paras[-1][3]) < 220: paras[-1][1] = e; paras[-1][3] += ('' if re.match(r'[，。？！、,.?!]', tx) else ' ') + tx
         else: paras.append([s, e, ch, tx])
