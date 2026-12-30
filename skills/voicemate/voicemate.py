@@ -15,6 +15,8 @@ TTS_SR = 24000
 TTS_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 CONF["silence"] = 0.5                     # 停顿 0.5 秒算说完一句
 DRY = "--dry" in sys.argv                # 体检：窗口隐藏、不开麦克风，20 秒后退出
+if DRY and os.environ.get("VM_TEST_BRAIN_FAIL"):     # 体检演练“大脑起不来”：不碰正式大脑
+    CONF.update(remote_sock="/Users/<you>/.callcue/nonexistent.sock", local_port=47393, remote_cmd="echo callcue brain FAILED; exit 1")
 REC_DIR = os.path.join(os.path.expanduser("~"), "Documents", "voicemate记录")
 
 class TTSStream:
@@ -733,6 +735,9 @@ class App:
         self.big.pack(fill="x", padx=8)
         self.vp_warn = tk.Label(r, text="⚠ 尚未登记老板声纹，认不出的人按老板处理（点右上「登记声纹」登记老板本人）", fg="#c62828", bg="#fde7e7",
                                 font=("Microsoft YaHei", 10, "bold"), anchor="w", padx=8)
+        self.brain_warn = tk.Label(r, fg="white", bg="#c62828", font=("Microsoft YaHei", 12, "bold"), anchor="w", justify="left",
+                                   wraplength=int(520 * s), padx=8, pady=4)
+        self.disc_since = time.time()
         self.card = tk.Frame(r, bg="#fff4d6", highlightthickness=2, highlightbackground="#e0a800")
         self.card_head = tk.Label(self.card, font=("Microsoft YaHei", 11, "bold"), bg="#fff4d6", fg="#7a4b00", anchor="w", justify="left", wraplength=int(520 * s))
         self.card_head.pack(fill="x", padx=8, pady=(6, 2))
@@ -784,6 +789,7 @@ class App:
         if not DRY: threading.Thread(target=capture, args=("me", sink, self.stop_cap), daemon=True).start()
         r.protocol("WM_DELETE_WINDOW", self.quit)
         r.after(500, self.vp_check)
+        r.after(1000, self.brain_check)
         r.after(40, self.poll)
 
     def toggle(self):
@@ -1011,6 +1017,23 @@ class App:
             self.vp_hinted = True
             self.vp_hint.config(text="你在现在这个环境下声纹分数偏低（最近平均 %.2f）：建议点「登记声纹」再登记一份（追加，不覆盖原来的）。" % (sum(r) / len(r)))
             self.vp_hint.pack(fill="x", padx=8, pady=(0, 2), after=self.ivwarn if self.core.iv else self.bar)
+
+    def brain_check(self):
+        """12-30：大脑起不来时只在底部小字里闪“正在连/断开重连”，面试模式下看不到，老板开会一小时没回答也没发现。
+        现在连不上超过 8 秒，顶上挂一条红色横幅，连上自动消失。"""
+        if self.core.link.connected.is_set():
+            if self.disc_since is not None and getattr(self, "bw_shown", False): logf("voicemate 大脑连上，横幅撤下")
+            self.disc_since = None
+            if getattr(self, "bw_shown", False): self.brain_warn.pack_forget(); self.bw_shown = False
+        else:
+            if self.disc_since is None: self.disc_since = time.time()
+            sec = int(time.time() - self.disc_since)
+            if sec >= 8:
+                self.brain_warn.config(text="⚠ 大脑没连上（已 %d 秒）：现在说的话、面试官的问题都不会有回答。正在自动重试；超过 1 分钟还这样，请在总控台找后勤。" % sec)
+                if not getattr(self, "bw_shown", False):
+                    self.brain_warn.pack(fill="x", padx=8, pady=(2, 2), after=self.bar); self.bw_shown = True
+                    logf("voicemate 大脑没连上横幅", sec, "秒")
+        self.root.after(1000, self.brain_check)
 
     def vp_check(self):
         """老板的声纹登记好以前，一直挂着红色提示。"""

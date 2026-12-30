@@ -58,3 +58,8 @@ tsx sh mac 'python -m pip install --user -i https://pypi.tuna.tsinghua.edu.cn/si
 - 大脑（brain.py / mock.py / voicemate 的 assistant.py）里不写本人姓名、学校、年级，统一用 `{ME}` 占位，运行时从 mini 上的 `~/.callcue/persona.json` 读：
   `{"name": "称呼", "enroll_year": 入学年份, "facts": "一句基本事实（{grade} 占年级）", "vi_rules": ["面试模式额外规则"], "vi_strip": ["档案里本人还没确认、先不给模型看的原文片段"]}`。没有这个文件时称呼用“用户”。
 - 笔记本端 voicemate.py 的本人称呼（也是声纹登记名）读 `%LOCALAPPDATA%\callcue\config.json` 的 `owner_name`，没写时是“老板”。
+
+## 12-30 大脑经 ssh 拉不起来（事故）
+- 现象：12-30 10:56–12:02 老板开会用小安面试模式，笔记本一直报 `callcue brain FAILED`，brain.out 是 `nohup: can't detach from console: No such process`。笔记本经 ssh（没有终端）调 brain.sh 时，macOS 的 nohup 失败，大脑起不来。12-26 还正常，之后系统更新（27.2.1）改了 nohup 的行为。
+- 修：brain.sh 不再用 nohup，改成 `( trap '' HUP; exec $PY $SRC ) … &!`；第一种方式的进程没了就再用 Python `start_new_session` 拉一次。都在笔记本→mini 的真实 ssh 线路上测过（含故意让第一种失败）。
+- 防再犯：①小安窗口连不上大脑超过 8 秒，顶上挂红色横幅“大脑没连上”（`--dry` 加环境变量 `VM_TEST_BRAIN_FAIL=1` 可演练）；②`selftest_launch.sh` 由哨兵每 12 小时经同一条 ssh 线路拉一个假大脑，失败才叫醒维护会话。
